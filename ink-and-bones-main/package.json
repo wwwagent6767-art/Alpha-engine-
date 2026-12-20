@@ -1,0 +1,56 @@
+{
+  "name": "@sero-ai/ink-and-bones",
+  "version": "0.2.0",
+  "description": "Deterministic TypeScript procedural puppet animation engine for pixel-art characters, with skeletons, inverse kinematics, cloth simulation, motion curves, and a renderer-agnostic player.",
+  "keywords": [
+    "procedural-animation",
+    "puppet-animation",
+    "pixel-art",
+    "sprite-animation",
+    "character-animation",
+    "skeletal-animation",
+    "inverse-kinematics",
+    "cloth-simulation",
+    "typescript",
+    "game-development"
+  ],
+  "homepage": "https://github.com/sero-labs/ink-and-bones#readme",
+  "bugs": {
+    "url": "https://github.com/sero-labs/ink-and-bones/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sero-labs/ink-and-bones.git"
+  },
+  "author": "Sero Labs",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "LICENSE"
+  ],
+  "scripts": {
+    "dev": "esbuild example/main.ts --bundle --outfile=example/dist/bundle.js --format=iife --watch --servedir=example --serve=8000",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit && tsc -p tsconfig.example.json --noEmit",
+    "test": "vitest run",
+    "build:example": "esbuild example/main.ts --bundle --outfile=example/dist/bundle.js --format=iife",
+    "build:media": "esbuild example/media.ts --bundle --outfile=/tmp/ink-media.cjs --format=cjs --platform=node && node /tmp/ink-media.cjs example/media",
+    "build:api": "node scripts/build-api-reference.mjs",
+    "build:docs": "node --experimental-strip-types scripts/build-authoring-md.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@types/node": "^22.19.11",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.7",
+    "esbuild": "0.28.1"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "Remix  Alpha — 2D TypeScript Physics Engine",
+  "description": "A programmable 2D rigid-body, soft-body, and particle physics engine written entirely in TypeScript with composable physical laws and an interactive simulation playground.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
