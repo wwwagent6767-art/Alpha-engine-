@@ -11,6 +11,7 @@ interface PreviewControllerProps {
   asset: AssetFile | null;
   readFile: (path: string) => Promise<Blob>;
   writeFile?: (path: string, content: string) => Promise<void>;
+  onRegisterSave?: (handler: (() => Promise<void>) | null) => void;
   onDownload?: (asset: AssetFile) => void;
   onClose?: () => void;
   onNavigatePrev?: () => void;
@@ -21,6 +22,7 @@ export const PreviewController: React.FC<PreviewControllerProps> = ({
   asset,
   readFile,
   writeFile,
+  onRegisterSave,
   onDownload,
   onClose,
   onNavigatePrev,
@@ -136,6 +138,7 @@ export const PreviewController: React.FC<PreviewControllerProps> = ({
                     asset={asset}
                     readFile={readFile}
                     writeFile={writeFile}
+                    onRegisterSave={onRegisterSave}
                     onNavigatePrev={onNavigatePrev}
                     onNavigateNext={onNavigateNext}
                   />

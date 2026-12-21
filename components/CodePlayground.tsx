@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useMemo, useRef } from 'react';
-import { Play, AlertTriangle, CheckCircle2, RotateCcw, FileCode2, X } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Play, AlertTriangle, CheckCircle2, RotateCcw, FileCode2, X, Save } from 'lucide-react';
 import type { AlphaPreset } from '@/lib/alpha/presets';
 
 export interface CompilerDiagnosticItem {
@@ -23,6 +23,9 @@ interface CodePlaygroundProps {
   onCodeChange: (next: string) => void;
   onSelectPreset: (preset: AlphaPreset) => void;
   onCloseFile?: () => void;
+  onSaveFile?: (targetRelativePath?: string) => Promise<boolean>;
+  isSavingFile?: boolean;
+  saveFeedback?: string | null;
   onCompileAndRun: () => void;
   isCompiling: boolean;
   diagnostics: CompilerDiagnosticItem[];
@@ -40,6 +43,9 @@ export default function CodePlayground({
   onCodeChange,
   onSelectPreset,
   onCloseFile,
+  onSaveFile,
+  isSavingFile = false,
+  saveFeedback = null,
   onCompileAndRun,
   isCompiling,
   diagnostics,
@@ -48,11 +54,44 @@ export default function CodePlayground({
 }: CodePlaygroundProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lineCount = useMemo(() => code.split('\n').length, [code]);
+  const [showSaveAsPrompt, setShowSaveAsPrompt] = useState(false);
+  const [saveFileName, setSaveFileName] = useState('');
+
+  const triggerSave = async () => {
+    if (!onSaveFile) return;
+    if (activeFilePath) {
+      await onSaveFile(activeFilePath);
+      return;
+    }
+    const defaultName = `${activePresetId || 'scene'}.ts`;
+    setSaveFileName(defaultName);
+    setShowSaveAsPrompt(true);
+  };
+
+  const confirmSaveToVirtualRoot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSaveFile) return;
+    const trimmed = saveFileName.trim();
+    if (!trimmed) return;
+    // Save under virtual-root directory unless user explicitly gave a root-relative path
+    const cleaned = trimmed.replace(/^\/+/, '');
+    const targetPath = cleaned.includes('/') ? cleaned : `virtual-root/${cleaned}`;
+    const ok = await onSaveFile(targetPath);
+    if (ok) {
+      setShowSaveAsPrompt(false);
+    }
+  };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       onCompileAndRun();
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      triggerSave();
       return;
     }
 
@@ -102,7 +141,7 @@ export default function CodePlayground({
               )}
             </div>
             <p className="text-[11px] text-slate-400 leading-snug">
-              Auto-saved to project. Runs only this file, its imports, and referenced images/audio.
+              Persisted in Local Storage under Real Root. Runs this module, its imports, and media.
               {executedFiles.length > 0 && (
                 <span className="text-sky-300 font-mono">
                   {' '}
@@ -157,6 +196,40 @@ export default function CodePlayground({
             )}
           </>
         )}
+
+        {showSaveAsPrompt && (
+          <form
+            onSubmit={confirmSaveToVirtualRoot}
+            className="flex items-center gap-1.5 bg-slate-900/95 border border-indigo-500/50 rounded-md p-1.5 mt-1"
+          >
+            <span className="text-[10px] font-mono text-indigo-300 shrink-0 pl-1">
+              virtual-root/
+            </span>
+            <input
+              type="text"
+              autoFocus
+              value={saveFileName}
+              onChange={(e) => setSaveFileName(e.target.value)}
+              placeholder="my_scene.ts"
+              className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs font-mono text-slate-100 focus:outline-none focus:border-indigo-400"
+            />
+            <button
+              type="submit"
+              disabled={!saveFileName.trim() || isSavingFile}
+              className="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-[11px] font-medium shrink-0"
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSaveAsPrompt(false)}
+              className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 shrink-0"
+              title="Cancel"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </form>
+        )}
       </div>
 
       {/* TypeScript Editor */}
@@ -184,9 +257,14 @@ export default function CodePlayground({
       </div>
 
       {/* Action & Status Bar */}
-      <div className="flex items-center justify-between gap-3 pt-1">
+      <div className="flex items-center justify-between gap-2 pt-1">
         <div className="flex items-center gap-2 text-xs text-slate-400 min-w-0">
-          {diagnostics.length === 0 && !runtimeError ? (
+          {saveFeedback ? (
+            <span className="flex items-center gap-1 text-cyan-300 truncate font-mono text-[11px]">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{saveFeedback}</span>
+            </span>
+          ) : diagnostics.length === 0 && !runtimeError ? (
             <span className="flex items-center gap-1.5 text-emerald-400 truncate">
               <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">
@@ -206,15 +284,34 @@ export default function CodePlayground({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={onCompileAndRun}
-          disabled={isCompiling}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 font-semibold text-xs transition-colors whitespace-nowrap shrink-0"
-        >
-          <Play className="w-3.5 h-3.5 fill-current" />
-          <span>{isCompiling ? 'Compiling…' : 'Compile & Run'}</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onSaveFile && (
+            <button
+              type="button"
+              onClick={triggerSave}
+              disabled={isSavingFile}
+              title={
+                activeFilePath
+                  ? `Save "${activeFilePath}" permanently to Local Storage (Ctrl+S)`
+                  : 'Save File to virtual-root in Local Storage (Ctrl+S)'
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold text-xs transition-colors whitespace-nowrap"
+            >
+              <Save className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{isSavingFile ? 'Saving…' : 'Save File'}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onCompileAndRun}
+            disabled={isCompiling}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 font-semibold text-xs transition-colors whitespace-nowrap"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>{isCompiling ? 'Compiling…' : 'Compile & Run'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Diagnostics / Runtime Error Box */}

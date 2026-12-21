@@ -19,7 +19,7 @@ export class AssetIndex {
   static buildTree(directories: string[], assets: AssetFile[]): DirectoryNode {
     const root: DirectoryNode = {
       id: 'node_root',
-      name: 'Project Root',
+      name: 'Real Root (alpha-root)',
       path: '',
       parentPath: '',
       children: [],
@@ -67,9 +67,15 @@ export class AssetIndex {
       }
     }
 
-    // Sort children alphabetically
+    // Sort children alphabetically (keeping virtual-root first inside Real Root)
     const sortNodeChildren = (node: DirectoryNode) => {
-      node.children.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+      node.children.sort((a, b) => {
+        if (node.path === '') {
+          if (a.path === 'virtual-root') return -1;
+          if (b.path === 'virtual-root') return 1;
+        }
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      });
       for (const child of node.children) {
         sortNodeChildren(child);
       }
@@ -152,7 +158,7 @@ export class AssetIndex {
    */
   static getBreadcrumbs(path: string): BreadcrumbItem[] {
     const norm = PathResolver.normalize(path);
-    const crumbs: BreadcrumbItem[] = [{ name: 'Project', path: '' }];
+    const crumbs: BreadcrumbItem[] = [{ name: 'Real Root', path: '' }];
     if (!norm) return crumbs;
 
     const parts = norm.split('/');

@@ -77,6 +77,16 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     passedCount: number;
     totalCount: number;
   } | null>(null);
+  const codeSaveHandlerRef = useRef<(() => Promise<void>) | null>(null);
+  const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [confirmReset, setConfirmReset] = useState<boolean>(false);
+
+  const showStatus = useCallback((type: 'success' | 'error', text: string) => {
+    setStatusMessage({ type, text });
+    setTimeout(() => {
+      setStatusMessage((prev) => (prev?.text === text ? null : prev));
+    }, 3000);
+  }, []);
 
   // Subscribe to shared projectAssetHub registry
   useEffect(() => {
@@ -152,6 +162,19 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     setCurrentDirectory('');
   };
 
+  const handleResetDemoProject = async () => {
+    if (!confirmReset) {
+      setConfirmReset(true);
+      setTimeout(() => setConfirmReset(false), 3500);
+      return;
+    }
+    setConfirmReset(false);
+    await projectAssetHub.resetStorageToDefault();
+    setActiveAdapterType('virtual');
+    setCurrentDirectory('');
+    showStatus('success', 'Restored default project & virtual-root in localStorage');
+  };
+
   // Safe file reader and writer functions passed down to viewers
   const handleReadFile = useCallback(async (path: string): Promise<Blob> => {
     if (!registryRef.current) throw new Error('Registry not ready');
@@ -160,11 +183,44 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     return registryRef.current.getAdapter().readFile(path);
   }, []);
 
-  const handleWriteFile = useCallback(async (path: string, content: string): Promise<void> => {
-    if (!opsRef.current || !registryRef.current) return;
-    await registryRef.current.getAdapter().writeFile(path, content);
-    await registryRef.current.sync();
+  const handleWriteFile = useCallback(
+    async (path: string, content: string): Promise<void> => {
+      if (!opsRef.current || !registryRef.current) return;
+      try {
+        await registryRef.current.getAdapter().writeFile(path, content);
+        await registryRef.current.sync();
+        showStatus('success', `Saved "${path}" to localStorage`);
+      } catch (err) {
+        showStatus('error', err instanceof Error ? err.message : `Failed to save "${path}"`);
+        throw err;
+      }
+    },
+    [showStatus]
+  );
+
+  const handleRegisterSave = useCallback((handler: (() => Promise<void>) | null) => {
+    codeSaveHandlerRef.current = handler;
   }, []);
+
+  const handleSaveFileAction = async () => {
+    if (!registryRef.current) return;
+    if (activeAsset) {
+      if (activeAsset.category === 'code' && codeSaveHandlerRef.current) {
+        await codeSaveHandlerRef.current();
+        return;
+      }
+      try {
+        const blob = activeAsset.blob || (await handleReadFile(activeAsset.relativePath));
+        await registryRef.current.getAdapter().writeFile(activeAsset.relativePath, blob);
+        await registryRef.current.sync();
+        showStatus('success', `Saved "${activeAsset.relativePath}" permanently to localStorage`);
+      } catch (err) {
+        showStatus('error', err instanceof Error ? err.message : 'Failed to save asset');
+      }
+      return;
+    }
+    promptCreateTextFile(currentDirectory || 'virtual-root');
+  };
 
   // Selection handlers
   const handleSelectAsset = (asset: AssetFile, isMulti: boolean, isRange: boolean) => {
@@ -224,21 +280,34 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   const promptCreateTextFile = (parentPath: string) => {
+    const targetDir = parentPath || 'virtual-root';
     setTextInputModal({
-      title: 'Create New Text File',
-      message: `Create a script or data file inside "${parentPath || '/'}"`,
+      title: 'Save New File',
+      message: `Save a file inside Real Root → "${targetDir}" (stored permanently in localStorage)`,
       defaultValue: 'script.ts',
-      submitLabel: 'Create File',
+      submitLabel: 'Save File',
       onSubmit: async (filename) => {
         setTextInputModal(null);
-        if (!opsRef.current) return;
-        const res = await opsRef.current.createTextFile(
-          parentPath,
-          filename,
-          '// New source file\n'
-        );
+        if (!opsRef.current || !registryRef.current) return;
+        const starter = filename.endsWith('.json')
+          ? '{\n  "saved": true\n}\n'
+          : filename.endsWith('.svg')
+          ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">\n  <circle cx="48" cy="48" r="36" fill="#38bdf8" />\n</svg>\n'
+          : '// New source file\n';
+        const res = await opsRef.current.createTextFile(targetDir, filename, starter);
         if (res.success) {
-          await registryRef.current?.sync();
+          await registryRef.current.sync();
+          const savedPath = res.affectedPaths[0];
+          const saved = savedPath ? registryRef.current.getAssetByPath(savedPath) : undefined;
+          if (saved) {
+            setCurrentDirectory(saved.parentPath);
+            setActiveAsset(saved);
+            setSelectedAssetIds(new Set([saved.id]));
+            setShowRightPreview(true);
+          }
+          showStatus('success', `Saved "${savedPath || filename}" to localStorage`);
+        } else if (res.error) {
+          showStatus('error', res.error);
         }
       },
     });
@@ -305,22 +374,30 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     if (!registryRef.current) return;
     const adapter = registryRef.current.getAdapter();
 
-    for (let i = 0; i < candidates.length; i++) {
-      const candidate = candidates[i];
-      const existing = registryRef.current.getAssetByPath(candidate.targetRelativePath);
-      if (existing) {
-        // Halt and prompt conflict resolution
-        setConflictQueue({
-          pending: candidates.slice(i + 1),
-          current: candidate,
-          existing,
-        });
-        return;
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        const candidate = candidates[i];
+        const existing = registryRef.current.getAssetByPath(candidate.targetRelativePath);
+        if (existing) {
+          // Halt and prompt conflict resolution
+          setConflictQueue({
+            pending: candidates.slice(i + 1),
+            current: candidate,
+            existing,
+          });
+          return;
+        }
+        // Write file
+        await adapter.writeFile(candidate.targetRelativePath, candidate.file);
       }
-      // Write file
-      await adapter.writeFile(candidate.targetRelativePath, candidate.file);
+      await registryRef.current.sync();
+      if (candidates.length > 0) {
+        showStatus('success', `Imported ${candidates.length} file${candidates.length === 1 ? '' : 's'} to localStorage`);
+      }
+    } catch (err) {
+      await registryRef.current.sync();
+      showStatus('error', err instanceof Error ? err.message : 'Failed to import files to localStorage');
     }
-    await registryRef.current.sync();
   };
 
   const handleConflictResolve = async (resolution: 'overwrite' | 'rename' | 'skip') => {
@@ -328,22 +405,27 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
     const { current, pending, existing } = conflictQueue;
     const adapter = registryRef.current.getAdapter();
 
-    if (resolution === 'overwrite') {
-      await adapter.writeFile(existing.relativePath, current.file);
-    } else if (resolution === 'rename') {
-      const existingPaths = new Set(registryRef.current.getAllAssets().map((a) => a.relativePath));
-      const res = FileImporter.resolveConflict(current.targetRelativePath, existingPaths, 'rename');
-      if (res.finalPath) {
-        await adapter.writeFile(res.finalPath, current.file);
+    try {
+      if (resolution === 'overwrite') {
+        await adapter.writeFile(existing.relativePath, current.file);
+      } else if (resolution === 'rename') {
+        const existingPaths = new Set(registryRef.current.getAllAssets().map((a) => a.relativePath));
+        const res = FileImporter.resolveConflict(current.targetRelativePath, existingPaths, 'rename');
+        if (res.finalPath) {
+          await adapter.writeFile(res.finalPath, current.file);
+        }
       }
-    }
-    // skip = no-op
+      // skip = no-op
 
-    setConflictQueue(null);
-    if (pending.length > 0) {
-      await processCandidates(pending);
-    } else {
-      await registryRef.current.sync();
+      setConflictQueue(null);
+      if (pending.length > 0) {
+        await processCandidates(pending);
+      } else {
+        await registryRef.current.sync();
+      }
+    } catch (err) {
+      setConflictQueue(null);
+      showStatus('error', err instanceof Error ? err.message : 'Failed to save conflicting file');
     }
   };
 
@@ -440,7 +522,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
                 : 'bg-indigo-950/80 text-indigo-300 border-indigo-800'
             }`}
           >
-            {activeAdapterType === 'browser' ? 'Local Folder Mounted' : 'Virtual Project Drive'}
+            {activeAdapterType === 'browser' ? 'Local Folder Mounted' : 'Real Root · LocalStorage'}
           </span>
 
           {/* Drive Mode Selector Buttons */}
@@ -451,12 +533,24 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           >
             Open Local Folder
           </button>
-          {activeAdapterType === 'browser' && (
+          {activeAdapterType === 'browser' ? (
             <button
               onClick={handleSwitchToVirtual}
               className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white transition-colors"
             >
-              Reset to Demo
+              Return to Storage
+            </button>
+          ) : (
+            <button
+              onClick={handleResetDemoProject}
+              className={`px-2 py-1 rounded transition-colors ${
+                confirmReset
+                  ? 'bg-rose-900/80 border border-rose-500 text-rose-100'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white'
+              }`}
+              title="Reset saved localStorage changes back to default demo workspace"
+            >
+              {confirmReset ? 'Confirm Reset?' : 'Reset Demo'}
             </button>
           )}
         </div>
@@ -474,14 +568,28 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
             Folder
           </button>
           <button
-            onClick={() => promptCreateTextFile(currentDirectory)}
+            onClick={() => promptCreateTextFile(currentDirectory || 'virtual-root')}
             className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center gap-1"
-            title="New File"
+            title="New File (saves to virtual-root when at Real Root)"
           >
             <svg className="w-3.5 h-3.5 text-indigo-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 13h6m-3-3v6m5 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
             </svg>
             File
+          </button>
+          <button
+            onClick={handleSaveFileAction}
+            className="px-2.5 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold flex items-center gap-1 shadow-sm transition-colors"
+            title={
+              activeAsset
+                ? `Save "${activeAsset.relativePath}" permanently to localStorage`
+                : 'Save a new file inside virtual-root'
+            }
+          >
+            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M17 21H7a2 2 0 01-2-2V5a2 2 0 012-2h8l4 4v12a2 2 0 01-2 2zM12 17v-5m-2.5 2.5L12 12l2.5 2.5" />
+            </svg>
+            Save File
           </button>
 
           <div className="h-4 w-px bg-slate-800 mx-0.5" />
@@ -578,6 +686,25 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
         )}
       </div>
 
+      {statusMessage && (
+        <div
+          className={`px-3 py-1.5 text-xs font-mono border-b flex items-center justify-between shrink-0 ${
+            statusMessage.type === 'error'
+              ? 'bg-rose-950/70 border-rose-800 text-rose-200'
+              : 'bg-emerald-950/60 border-emerald-800 text-emerald-300'
+          }`}
+        >
+          <span>{statusMessage.text}</span>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            className="text-xs opacity-70 hover:opacity-100 px-1"
+          >
+            &times;
+          </button>
+        </div>
+      )}
+
       {/* 3-Zone Workspace Body */}
       <div className="flex-1 flex overflow-hidden">
         {/* Left: Directory Tree */}
@@ -626,6 +753,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
               asset={activeAsset}
               readFile={handleReadFile}
               writeFile={handleWriteFile}
+              onRegisterSave={handleRegisterSave}
               onDownload={handleExportSingle}
               onClose={() => setShowRightPreview(false)}
               onNavigatePrev={() => handleNavigateAsset(-1)}

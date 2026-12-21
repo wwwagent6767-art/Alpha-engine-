@@ -22,7 +22,9 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
   onDeleteFolder,
   onImportToDirectory,
 }) => {
-  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(new Set(['', 'assets', 'assets/sprites', 'assets/sounds']));
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(
+    new Set(['', 'virtual-root', 'assets', 'assets/sprites', 'assets/sounds'])
+  );
   const [filterQuery, setFilterQuery] = useState('');
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; path: string } | null>(null);
 
@@ -49,6 +51,7 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
 
   const renderNode = (node: DirectoryNode, depth = 0) => {
     const isRoot = node.path === '';
+    const isVirtualRoot = node.path === 'virtual-root';
     const isSelected = currentDirectory === node.path;
     const isExpanded = expandedPaths.has(node.path);
     const hasChildren = node.children.length > 0;
@@ -95,7 +98,9 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
 
             {/* Folder Icon */}
             <svg
-              className={`w-4 h-4 shrink-0 ${isSelected ? 'text-cyan-400' : 'text-amber-400/90'}`}
+              className={`w-4 h-4 shrink-0 ${
+                isSelected ? 'text-cyan-400' : isVirtualRoot ? 'text-indigo-400' : 'text-amber-400/90'
+              }`}
               fill="currentColor"
               viewBox="0 0 24 24"
             >
@@ -107,6 +112,11 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
             </svg>
 
             <span className="truncate">{node.name}</span>
+            {isVirtualRoot && (
+              <span className="text-[9px] font-mono uppercase px-1 py-0.2 rounded bg-indigo-950 text-indigo-300 border border-indigo-800/80 shrink-0">
+                Virtual
+              </span>
+            )}
           </div>
 
           {/* Quick Hover Actions */}
@@ -207,7 +217,7 @@ export const ProjectTree: React.FC<ProjectTreeProps> = ({
             </svg>
             Import Files Here
           </button>
-          {contextMenu.path !== '' && (
+          {contextMenu.path !== '' && contextMenu.path !== 'virtual-root' && (
             <>
               <div className="h-px bg-slate-800 my-1" />
               <button

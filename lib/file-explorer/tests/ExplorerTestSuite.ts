@@ -90,7 +90,7 @@ export class ExplorerTestSuite {
 
     // 4. Duplicate Filename Ambiguity Detection
     try {
-      const vfs = new VirtualFileSystem();
+      const vfs = new VirtualFileSystem({ persist: false });
       const registry = new AssetRegistry(vfs);
       await registry.sync();
 
@@ -129,7 +129,7 @@ export class ExplorerTestSuite {
 
     // 5. FileOperations: Safe creation, renaming, moving, and deletion
     try {
-      const testVfs = new VirtualFileSystem();
+      const testVfs = new VirtualFileSystem({ persist: false });
       const ops = new FileOperations(testVfs);
 
       // Create new folder
@@ -194,6 +194,46 @@ export class ExplorerTestSuite {
       );
     } catch (err) {
       record('ops_err', 'File Operations Error', 'file_operations', false, String(err));
+    }
+
+    // 6. Real Root / Virtual Root Hierarchy & LocalStorage Persistence
+    try {
+      const scratchKey = `alpha_selftest_vfs_${Date.now()}`;
+      const writerVfs = new VirtualFileSystem({ persist: true, storageKey: scratchKey, autoHydrate: true });
+      const rootList = await writerVfs.listDirectory('');
+      const hasVirtualRoot = rootList.directories.includes('virtual-root') && rootList.directories.includes('assets');
+
+      await writerVfs.writeFile('virtual-root/persisted_scene.ts', 'export const ok = true;\n');
+      await writerVfs.writeFile(
+        'virtual-root/saved_sprite.svg',
+        new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>'], { type: 'image/svg+xml' })
+      );
+
+      const readerVfs = new VirtualFileSystem({ persist: true, storageKey: scratchKey, autoHydrate: true });
+      const savedTs = await readerVfs.readFile('virtual-root/persisted_scene.ts');
+      const savedSvg = await readerVfs.readFile('virtual-root/saved_sprite.svg');
+      const persistedOk =
+        hasVirtualRoot &&
+        (await savedTs.text()).includes('export const ok = true') &&
+        savedSvg.type === 'image/svg+xml' &&
+        (await savedSvg.text()).includes('<svg');
+
+      readerVfs.resetStorageToDefault();
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem(scratchKey);
+      }
+
+      record(
+        'storage_virtual_root',
+        'Real Root / Virtual Root & Persistence',
+        'file_operations',
+        persistedOk,
+        persistedOk
+          ? 'Real root contains virtual-root & project folders; text and image Blobs persist cleanly'
+          : 'Failed to verify real/virtual root hierarchy or persistence'
+      );
+    } catch (err) {
+      record('storage_err', 'Persistence Check Error', 'file_operations', false, String(err));
     }
 
     const passedCount = results.filter((r) => r.passed).length;

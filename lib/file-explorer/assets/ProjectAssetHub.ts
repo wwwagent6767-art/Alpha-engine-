@@ -54,6 +54,7 @@ export class ProjectAssetHub {
 
   private activeAdapterType: 'virtual' | 'browser' = 'virtual';
   private activeScriptDir: string = '';
+  private hydrationPromise: Promise<void> | null = null;
   private objectUrlCache = new Map<string, { url: string; blob: Blob }>();
   private imageCache = new Map<string, CachedImageEntry>();
   private warnedAmbiguous = new Set<string>();
@@ -61,7 +62,7 @@ export class ProjectAssetHub {
   private unsubscribeRegistry: () => void;
 
   constructor() {
-    this.vfs = new VirtualFileSystem();
+    this.vfs = new VirtualFileSystem({ persist: true, autoHydrate: false });
     this.registry = new AssetRegistry(this.vfs);
     this.ops = new FileOperations(this.vfs);
 
@@ -80,6 +81,24 @@ export class ProjectAssetHub {
     }
   }
 
+  /**
+   * Hydrates persisted files & folders from browser localStorage after client mount
+   * so Next.js SSR markup matches initial client render with zero hydration mismatch.
+   */
+  public async hydrateFromStorage(): Promise<void> {
+    if (this.activeAdapterType !== 'virtual') return;
+    if (this.hydrationPromise) {
+      return this.hydrationPromise;
+    }
+    this.hydrationPromise = (async () => {
+      const changed = this.vfs.hydrateFromStorage();
+      if (changed) {
+        await this.registry.sync();
+      }
+    })();
+    return this.hydrationPromise;
+  }
+
   public getAdapterType(): 'virtual' | 'browser' {
     return this.activeAdapterType;
   }
@@ -95,11 +114,19 @@ export class ProjectAssetHub {
 
   public async resetToVirtual(): Promise<void> {
     this.setAdapter(this.vfs, 'virtual');
+    this.vfs.hydrateFromStorage();
+    await this.registry.sync();
+  }
+
+  public async resetStorageToDefault(): Promise<void> {
+    this.vfs.resetStorageToDefault();
+    this.setAdapter(this.vfs, 'virtual');
     await this.registry.sync();
   }
 
   public async sync(): Promise<void> {
     this.warnedMissing.clear();
+    await this.hydrateFromStorage();
     await this.registry.sync();
   }
 

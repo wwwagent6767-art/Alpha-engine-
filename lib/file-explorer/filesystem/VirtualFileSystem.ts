@@ -2,6 +2,107 @@ import type { AssetFile, FileSystemAdapter } from '../types/AssetTypes';
 import { PathResolver } from './PathResolver';
 import { FileValidation } from './FileValidation';
 
+export const REAL_ROOT_FOLDER = 'alpha-root';
+export const VIRTUAL_ROOT_FOLDER = 'virtual-root';
+export const DEFAULT_ROOT_STORAGE_KEY = 'alpha_engine_real_root_v1';
+
+interface PersistedFileDescriptor {
+  id: string;
+  relativePath: string;
+  mimeType: string;
+  size: number;
+  lastModified: number;
+  encoding: 'utf8' | 'base64';
+  payloadKey: string;
+  metadata?: Record<string, unknown>;
+}
+
+interface PersistedRootManifest {
+  version: 1;
+  rootFolder: string;
+  virtualRoot: string;
+  directories: string[];
+  deletedDefaults: string[];
+  deletedDefaultDirs: string[];
+  customFiles: Record<string, PersistedFileDescriptor>;
+}
+
+export interface VirtualFileSystemOptions {
+  persist?: boolean;
+  storageKey?: string;
+  autoHydrate?: boolean;
+}
+
+const TEXT_EXTENSIONS = new Set([
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'json',
+  'svg',
+  'md',
+  'txt',
+  'css',
+  'html',
+  'htm',
+  'xml',
+  'csv',
+]);
+
+function isTextPersistedFile(extension: string, mimeType: string): boolean {
+  const ext = (extension || '').toLowerCase();
+  const mime = (mimeType || '').toLowerCase();
+  if (
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    mime === 'image/svg+xml' ||
+    mime === 'application/javascript' ||
+    mime === 'application/xml'
+  ) {
+    return true;
+  }
+  return TEXT_EXTENSIONS.has(ext);
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function getLocalStorageSafe(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      const candidate = (globalThis as { localStorage?: Storage }).localStorage;
+      if (candidate && typeof candidate.getItem === 'function' && typeof candidate.setItem === 'function') {
+        return candidate;
+      }
+    }
+  } catch {
+    // Ignore storage access errors (private browsing, sandboxed iframes, etc.)
+  }
+  return null;
+}
+
 /**
  * Generates an in-memory 16-bit PCM WAV Blob with procedural tones (e.g., sine jump, coin chirp, explosion, laser).
  * This ensures the AudioViewer and Web Audio API waveform renderer have 100% valid audio data out-of-the-box.
@@ -251,62 +352,320 @@ export function generateSyntheticSvgBlob(
 }
 
 /**
- * In-memory Virtual File System that implements the FileSystemAdapter interface.
- * Stores all files as Blobs, supporting full project CRUD without disk access.
+ * Persistent Local-Storage Virtual File System implementing the FileSystemAdapter interface.
+ * Maintains a real root container ("alpha-root") inside which all project folders —
+ * including the "virtual-root" directory used for saving files — permanently reside.
+ * Stores text/SVG as UTF-8 and binary images/audio as Base64, reconstructing full Blob instances
+ * on hydration so canvas/audio rendering works seamlessly across reloads.
  */
 export class VirtualFileSystem implements FileSystemAdapter {
   readonly id = 'virtual-fs';
-  readonly name = 'Project Virtual Drive';
+  readonly name = 'Local Storage Root (alpha-root)';
   readonly isNative = false;
   readonly isReadOnly = false;
+  readonly realRootFolder = REAL_ROOT_FOLDER;
+  readonly virtualRootDirectory = VIRTUAL_ROOT_FOLDER;
+
+  private readonly persistEnabled: boolean;
+  private readonly storageKey: string;
+  private hasHydrated = false;
 
   private files: Map<string, { asset: AssetFile; blob: Blob }> = new Map();
-  private directories: Set<string> = new Set(['', 'assets', 'assets/sprites', 'assets/sounds', 'assets/levels', 'src', 'config']);
+  private directories: Set<string> = new Set([
+    '',
+    VIRTUAL_ROOT_FOLDER,
+    'assets',
+    'assets/sprites',
+    'assets/sounds',
+    'assets/levels',
+    'src',
+    'config',
+  ]);
+  private defaultFilePaths: Set<string> = new Set();
+  private defaultDirectoryPaths: Set<string> = new Set();
+  private deletedDefaultFiles: Set<string> = new Set();
+  private deletedDefaultDirs: Set<string> = new Set();
+  private customFiles: Map<string, PersistedFileDescriptor> = new Map();
 
-  constructor() {
+  constructor(options: VirtualFileSystemOptions = {}) {
+    this.persistEnabled = options.persist ?? true;
+    this.storageKey = options.storageKey ?? DEFAULT_ROOT_STORAGE_KEY;
+
     this.seedDefaultProject();
+
+    if (options.autoHydrate) {
+      this.hydrateFromStorage();
+    }
   }
 
   async initialize(): Promise<void> {
-    // Virtual FS is always ready instantly
-    return Promise.resolve();
+    this.hydrateFromStorage();
+  }
+
+  private filePayloadKey(relativePath: string): string {
+    return `${this.storageKey}:file:${encodeURIComponent(relativePath)}`;
   }
 
   /**
-   * Populate realistic game project assets.
+   * Hydrate persisted directories, edits, creations, and deletions from localStorage.
+   * Safe to call multiple times (no-op after initial hydration unless reset).
+   */
+  public hydrateFromStorage(): boolean {
+    if (this.hasHydrated) return false;
+    this.hasHydrated = true;
+
+    if (!this.persistEnabled) return false;
+    const storage = getLocalStorageSafe();
+    if (!storage) return false;
+
+    const raw = storage.getItem(this.storageKey);
+    if (!raw) {
+      // First visit: establish real root manifest containing virtual-root & initial folders
+      this.writeManifestOnly(storage);
+      return false;
+    }
+
+    try {
+      const parsed = JSON.parse(raw) as Partial<PersistedRootManifest>;
+      if (!parsed || parsed.version !== 1) return false;
+
+      // 1. Apply deleted seeded defaults (unless it is the protected real/virtual root)
+      if (Array.isArray(parsed.deletedDefaults)) {
+        for (const delPath of parsed.deletedDefaults) {
+          const norm = PathResolver.normalize(delPath);
+          if (!norm) continue;
+          this.deletedDefaultFiles.add(norm);
+          this.files.delete(norm);
+        }
+      }
+
+      if (Array.isArray(parsed.deletedDefaultDirs)) {
+        for (const delDir of parsed.deletedDefaultDirs) {
+          const norm = PathResolver.normalize(delDir);
+          if (!norm || norm === VIRTUAL_ROOT_FOLDER) continue;
+          this.deletedDefaultDirs.add(norm);
+          this.directories.delete(norm);
+        }
+      }
+
+      // 2. Restore directories inside Real Root (always keep '' and 'virtual-root')
+      this.directories.add('');
+      this.directories.add(VIRTUAL_ROOT_FOLDER);
+      if (Array.isArray(parsed.directories)) {
+        for (const dir of parsed.directories) {
+          const norm = PathResolver.normalize(dir);
+          if (norm) {
+            let cur = '';
+            for (const seg of norm.split('/')) {
+              cur = cur ? `${cur}/${seg}` : seg;
+              this.directories.add(cur);
+            }
+          }
+        }
+      }
+
+      // 3. Restore all custom/edited/imported files and reconstruct real Blob objects
+      if (parsed.customFiles && typeof parsed.customFiles === 'object') {
+        for (const [relKey, desc] of Object.entries(parsed.customFiles)) {
+          if (!desc || typeof desc.payloadKey !== 'string') continue;
+          const normPath = PathResolver.normalize(desc.relativePath || relKey);
+          if (!normPath) continue;
+
+          const payload = storage.getItem(desc.payloadKey);
+          if (payload === null) continue;
+
+          let blob: Blob;
+          try {
+            if (desc.encoding === 'base64') {
+              const bytes = base64ToUint8(payload);
+              blob = new Blob([bytes], { type: desc.mimeType || 'application/octet-stream' });
+            } else {
+              blob = new Blob([payload], { type: desc.mimeType || 'text/plain' });
+            }
+          } catch {
+            continue;
+          }
+
+          this.customFiles.set(normPath, { ...desc, relativePath: normPath });
+          this.registerVirtualFile(normPath, blob, desc.metadata, {
+            id: desc.id,
+            lastModified: desc.lastModified,
+          });
+        }
+      }
+
+      return true;
+    } catch (err) {
+      console.warn('[Alpha VFS] Failed to hydrate persisted filesystem from localStorage:', err);
+      return false;
+    }
+  }
+
+  private ensureHydratedBeforeMutation(): void {
+    if (!this.hasHydrated) {
+      this.hydrateFromStorage();
+    }
+  }
+
+  private writeManifestOnly(storage: Storage): void {
+    const manifest: PersistedRootManifest = {
+      version: 1,
+      rootFolder: this.realRootFolder,
+      virtualRoot: this.virtualRootDirectory,
+      directories: Array.from(this.directories).sort(),
+      deletedDefaults: Array.from(this.deletedDefaultFiles).sort(),
+      deletedDefaultDirs: Array.from(this.deletedDefaultDirs).sort(),
+      customFiles: Object.fromEntries(this.customFiles.entries()),
+    };
+
+    try {
+      storage.setItem(this.storageKey, JSON.stringify(manifest));
+    } catch (err) {
+      throw new Error(
+        `Failed to persist project directory to localStorage (storage quota may be full): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+  }
+
+  private syncManifestToStorage(): void {
+    if (!this.persistEnabled) return;
+    const storage = getLocalStorageSafe();
+    if (!storage) return;
+    this.writeManifestOnly(storage);
+  }
+
+  private async persistSingleFileToStorage(asset: AssetFile, blob: Blob): Promise<void> {
+    if (!this.persistEnabled) return;
+    const storage = getLocalStorageSafe();
+    if (!storage) return;
+
+    const payloadKey = this.filePayloadKey(asset.relativePath);
+    const useText = isTextPersistedFile(asset.extension, asset.mimeType);
+    const encoding: 'utf8' | 'base64' = useText ? 'utf8' : 'base64';
+
+    let payload: string;
+    if (useText) {
+      payload = await blob.text();
+    } else {
+      const ab = await blob.arrayBuffer();
+      payload = uint8ToBase64(new Uint8Array(ab));
+    }
+
+    try {
+      storage.setItem(payloadKey, payload);
+    } catch (err) {
+      throw new Error(
+        `Cannot save "${asset.relativePath}" to browser localStorage (quota exceeded): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+
+    this.deletedDefaultFiles.delete(asset.relativePath);
+    this.customFiles.set(asset.relativePath, {
+      id: asset.id,
+      relativePath: asset.relativePath,
+      mimeType: asset.mimeType,
+      size: asset.size,
+      lastModified: asset.lastModified,
+      encoding,
+      payloadKey,
+      metadata: asset.metadata,
+    });
+
+    this.writeManifestOnly(storage);
+  }
+
+  private removePersistedFileEntry(relativePath: string, storage: Storage | null): void {
+    const desc = this.customFiles.get(relativePath);
+    if (desc && storage) {
+      storage.removeItem(desc.payloadKey);
+    } else if (storage) {
+      storage.removeItem(this.filePayloadKey(relativePath));
+    }
+    this.customFiles.delete(relativePath);
+    if (this.defaultFilePaths.has(relativePath)) {
+      this.deletedDefaultFiles.add(relativePath);
+    }
+  }
+
+  /**
+   * Resets localStorage persistence back to the factory default real root + virtual root project.
+   */
+  public resetStorageToDefault(): void {
+    const storage = getLocalStorageSafe();
+    if (storage && this.persistEnabled) {
+      for (const desc of this.customFiles.values()) {
+        storage.removeItem(desc.payloadKey);
+      }
+      storage.removeItem(this.storageKey);
+    }
+    this.files.clear();
+    this.directories = new Set([
+      '',
+      VIRTUAL_ROOT_FOLDER,
+      'assets',
+      'assets/sprites',
+      'assets/sounds',
+      'assets/levels',
+      'src',
+      'config',
+    ]);
+    this.defaultFilePaths.clear();
+    this.defaultDirectoryPaths.clear();
+    this.deletedDefaultFiles.clear();
+    this.deletedDefaultDirs.clear();
+    this.customFiles.clear();
+    this.hasHydrated = false;
+    this.seedDefaultProject();
+    this.hydrateFromStorage();
+  }
+
+  /**
+   * Populate realistic game project assets inside the Real Root ("alpha-root").
    */
   private seedDefaultProject(): void {
+    const seedFile = (
+      rawPath: string,
+      blob: Blob,
+      metadata?: Record<string, unknown>
+    ) => {
+      const asset = this.registerVirtualFile(rawPath, blob, metadata);
+      this.defaultFilePaths.add(asset.relativePath);
+    };
+
     // 1. Audio Assets
-    this.registerVirtualFile('assets/sounds/jump.wav', generateSyntheticWavBlob('jump'), {
+    seedFile('assets/sounds/jump.wav', generateSyntheticWavBlob('jump'), {
       duration: 0.35,
       sampleRate: 22050,
       channels: 1,
     });
-    this.registerVirtualFile('assets/sounds/coin.wav', generateSyntheticWavBlob('coin'), {
+    seedFile('assets/sounds/coin.wav', generateSyntheticWavBlob('coin'), {
       duration: 0.35,
       sampleRate: 22050,
       channels: 1,
     });
-    this.registerVirtualFile('assets/sounds/laser.wav', generateSyntheticWavBlob('laser'), {
+    seedFile('assets/sounds/laser.wav', generateSyntheticWavBlob('laser'), {
       duration: 0.35,
       sampleRate: 22050,
       channels: 1,
     });
-    this.registerVirtualFile('assets/sounds/explosion.wav', generateSyntheticWavBlob('explosion'), {
+    seedFile('assets/sounds/explosion.wav', generateSyntheticWavBlob('explosion'), {
       duration: 0.6,
       sampleRate: 22050,
       channels: 1,
     });
-    this.registerVirtualFile('assets/sounds/ambient_loop.wav', generateSyntheticWavBlob('ambient'), {
+    seedFile('assets/sounds/ambient_loop.wav', generateSyntheticWavBlob('ambient'), {
       duration: 1.2,
       sampleRate: 22050,
       channels: 1,
     });
 
     // 2. Duplicate audio file in subfolder for Testing Ambiguity Detection
-    // e.g. assets/effects/jump.wav sharing the filename "jump.wav" with assets/sounds/jump.wav
     this.directories.add('assets/effects');
-    this.registerVirtualFile('assets/effects/jump.wav', generateSyntheticWavBlob('jump'), {
+    seedFile('assets/effects/jump.wav', generateSyntheticWavBlob('jump'), {
       duration: 0.35,
       sampleRate: 22050,
       channels: 1,
@@ -314,23 +673,23 @@ export class VirtualFileSystem implements FileSystemAdapter {
     });
 
     // 3. Image Assets
-    this.registerVirtualFile('assets/sprites/bird_hero.svg', generateSyntheticSvgBlob('player'), {
+    seedFile('assets/sprites/bird_hero.svg', generateSyntheticSvgBlob('player'), {
       width: 128,
       height: 128,
     });
-    this.registerVirtualFile('assets/sprites/gold_coin.svg', generateSyntheticSvgBlob('coin'), {
+    seedFile('assets/sprites/gold_coin.svg', generateSyntheticSvgBlob('coin'), {
       width: 96,
       height: 96,
     });
-    this.registerVirtualFile('assets/sprites/spiky_enemy.svg', generateSyntheticSvgBlob('enemy'), {
+    seedFile('assets/sprites/spiky_enemy.svg', generateSyntheticSvgBlob('enemy'), {
       width: 128,
       height: 128,
     });
-    this.registerVirtualFile('assets/sprites/terrain_tileset.svg', generateSyntheticSvgBlob('tileset'), {
+    seedFile('assets/sprites/terrain_tileset.svg', generateSyntheticSvgBlob('tileset'), {
       width: 192,
       height: 192,
     });
-    this.registerVirtualFile('assets/sprites/night_sky.svg', generateSyntheticSvgBlob('background'), {
+    seedFile('assets/sprites/night_sky.svg', generateSyntheticSvgBlob('background'), {
       width: 320,
       height: 180,
     });
@@ -355,14 +714,14 @@ export class VirtualFileSystem implements FileSystemAdapter {
         },
         animation: {
           flapSpeed: 1.4,
-          maxTiltAngle: 0.785, // ~45 deg
+          maxTiltAngle: 0.785,
           glideDamping: 0.98,
         },
       },
       null,
       2
     );
-    this.registerVirtualFile(
+    seedFile(
       'config/physics_rules.json',
       new Blob([playerConfigJson], { type: 'application/json' })
     );
@@ -382,7 +741,7 @@ export class VirtualFileSystem implements FileSystemAdapter {
       null,
       2
     );
-    this.registerVirtualFile(
+    seedFile(
       'assets/levels/level_01.json',
       new Blob([levelDataJson], { type: 'application/json' })
     );
@@ -417,7 +776,7 @@ export class PlayerBirdController {
   }
 }
 `;
-    this.registerVirtualFile(
+    seedFile(
       'src/PlayerController.ts',
       new Blob([characterControllerTs], { type: 'text/typescript' }),
       { lineCount: characterControllerTs.split('\n').length }
@@ -442,7 +801,7 @@ export function spawnCoins(world: World, count: number): void {
   }
 }
 `;
-    this.registerVirtualFile(
+    seedFile(
       'scenes/folderA/helpers.ts',
       new Blob([folderAHelpersTs], { type: 'text/typescript' }),
       { lineCount: folderAHelpersTs.split('\n').length }
@@ -501,7 +860,7 @@ export function build() {
   return world;
 }
 `;
-    this.registerVirtualFile(
+    seedFile(
       'scenes/folderA/sceneA.ts',
       new Blob([folderASceneTs], { type: 'text/typescript' }),
       { lineCount: folderASceneTs.split('\n').length }
@@ -574,7 +933,7 @@ export function build() {
   return world;
 }
 `;
-    this.registerVirtualFile(
+    seedFile(
       'scenes/folderB/sceneB.ts',
       new Blob([folderBSceneTs], { type: 'text/typescript' }),
       { lineCount: folderBSceneTs.split('\n').length }
@@ -582,7 +941,8 @@ export function build() {
 
     const readmeMd = `# 2D Physics Game Engine Project Assets
 
-This project directory contains all assets managed by the **Project Files** sidebar and **Asset Explorer**:
+All folders — including \`${VIRTUAL_ROOT_FOLDER}/\` — live inside the Real Root folder (\`${REAL_ROOT_FOLDER}\`) and persist permanently in browser \`localStorage\`:
+- \`${VIRTUAL_ROOT_FOLDER}/\`: Default Virtual Root directory for newly saved scripts & custom project files.
 - \`scenes/folderA/\`: Example scene A importing \`./helpers\` plus images/audio directly.
 - \`scenes/folderB/\`: Independent example scene B (strictly isolated from Folder A unless imported).
 - \`assets/sounds/\`: Sound effects and ambient audio.
@@ -598,17 +958,22 @@ import skyBg from '../../assets/sprites/night_sky.svg';
 import coinSfx from '../../assets/sounds/coin.wav';
 \`\`\`
 `;
-    this.registerVirtualFile(
+    seedFile(
       'README.md',
       new Blob([readmeMd], { type: 'text/markdown' }),
       { lineCount: readmeMd.split('\n').length }
     );
+
+    for (const d of this.directories) {
+      if (d) this.defaultDirectoryPaths.add(d);
+    }
   }
 
   private registerVirtualFile(
     rawPath: string,
     blob: Blob,
-    metadata?: Record<string, unknown>
+    metadata?: Record<string, unknown>,
+    preserve?: { id?: string; lastModified?: number }
   ): AssetFile {
     const relativePath = PathResolver.normalize(rawPath);
     const parentPath = PathResolver.getParent(relativePath);
@@ -617,16 +982,24 @@ import coinSfx from '../../assets/sounds/coin.wav';
     const mimeType = FileValidation.getMimeType(extension, blob.type);
     const category = FileValidation.categorize(extension, mimeType);
 
-    // Auto-create parent directory entries
+    // Ensure proper MIME type on Blob so ObjectURL rendering matches extension
+    const typedBlob =
+      blob.type === mimeType || !mimeType
+        ? blob
+        : new Blob([blob], { type: mimeType });
+
+    // Auto-create parent directory entries inside Real Root
     if (parentPath) {
       let current = '';
       for (const part of parentPath.split('/')) {
         current = current ? `${current}/${part}` : part;
         this.directories.add(current);
+        this.deletedDefaultDirs.delete(current);
       }
     }
 
-    const id = `asset_${Math.random().toString(36).slice(2, 10)}`;
+    const existing = this.files.get(relativePath)?.asset;
+    const id = preserve?.id || existing?.id || `asset_${Math.random().toString(36).slice(2, 10)}`;
     const asset: AssetFile = {
       id,
       name,
@@ -634,14 +1007,14 @@ import coinSfx from '../../assets/sounds/coin.wav';
       relativePath,
       parentPath,
       mimeType,
-      size: blob.size,
+      size: typedBlob.size,
       category,
-      lastModified: Date.now(),
-      blob,
-      metadata: metadata || {},
+      lastModified: preserve?.lastModified ?? Date.now(),
+      blob: typedBlob,
+      metadata: metadata ?? existing?.metadata ?? {},
     };
 
-    this.files.set(relativePath, { asset, blob });
+    this.files.set(relativePath, { asset, blob: typedBlob });
     return asset;
   }
 
@@ -685,39 +1058,68 @@ import coinSfx from '../../assets/sounds/coin.wav';
   }
 
   async writeFile(path: string, data: Blob | string): Promise<void> {
+    this.ensureHydratedBeforeMutation();
     const norm = PathResolver.normalize(path);
-    const blob = typeof data === 'string' ? new Blob([data], { type: 'text/plain' }) : data;
-    this.registerVirtualFile(norm, blob);
+    if (!norm) {
+      throw new Error('Cannot write file at empty root path.');
+    }
+    const ext = PathResolver.getExtension(norm);
+    const inferredMime = FileValidation.getMimeType(ext);
+    const blob =
+      typeof data === 'string'
+        ? new Blob([data], { type: inferredMime })
+        : data;
+    const asset = this.registerVirtualFile(norm, blob);
+    await this.persistSingleFileToStorage(asset, asset.blob ?? blob);
   }
 
   async createDirectory(path: string): Promise<void> {
+    this.ensureHydratedBeforeMutation();
     const norm = PathResolver.normalize(path);
     if (!norm) return;
     let cur = '';
     for (const seg of norm.split('/')) {
       cur = cur ? `${cur}/${seg}` : seg;
       this.directories.add(cur);
+      this.deletedDefaultDirs.delete(cur);
     }
+    this.syncManifestToStorage();
   }
 
   async rename(path: string, newName: string): Promise<void> {
+    this.ensureHydratedBeforeMutation();
     const norm = PathResolver.normalize(path);
+    if (!norm) {
+      throw new Error('Cannot rename the Real Root folder.');
+    }
+    if (norm === VIRTUAL_ROOT_FOLDER) {
+      throw new Error(`Cannot rename the reserved Virtual Root folder "${VIRTUAL_ROOT_FOLDER}".`);
+    }
+
+    const cleanNewName = PathResolver.getFilename(newName);
     const parent = PathResolver.getParent(norm);
-    const targetPath = parent ? `${parent}/${newName}` : newName;
+    const targetPath = parent ? `${parent}/${cleanNewName}` : cleanNewName;
+    const storage = getLocalStorageSafe();
 
     // Check if it's a file
     const fileEntry = this.files.get(norm);
     if (fileEntry) {
       this.files.delete(norm);
-      this.registerVirtualFile(targetPath, fileEntry.blob, fileEntry.asset.metadata);
+      this.removePersistedFileEntry(norm, storage);
+      const updated = this.registerVirtualFile(targetPath, fileEntry.blob, fileEntry.asset.metadata);
+      await this.persistSingleFileToStorage(updated, updated.blob ?? fileEntry.blob);
       return;
     }
 
     // Check if it's a directory
     if (this.directories.has(norm)) {
       this.directories.delete(norm);
+      if (this.defaultDirectoryPaths.has(norm)) {
+        this.deletedDefaultDirs.add(norm);
+      }
       this.directories.add(targetPath);
-      // Migrate all child files and subdirectories
+      this.deletedDefaultDirs.delete(targetPath);
+
       const prefix = `${norm}/`;
       const targetPrefix = `${targetPath}/`;
 
@@ -735,7 +1137,9 @@ import coinSfx from '../../assets/sounds/coin.wav';
       }
       for (const item of filesToMigrate) {
         this.files.delete(item.oldPath);
-        this.registerVirtualFile(item.newPath, item.blob, item.meta);
+        this.removePersistedFileEntry(item.oldPath, storage);
+        const migrated = this.registerVirtualFile(item.newPath, item.blob, item.meta);
+        await this.persistSingleFileToStorage(migrated, migrated.blob ?? item.blob);
       }
 
       const dirsToMigrate: string[] = [];
@@ -746,8 +1150,15 @@ import coinSfx from '../../assets/sounds/coin.wav';
       }
       for (const oldDir of dirsToMigrate) {
         this.directories.delete(oldDir);
-        this.directories.add(`${targetPrefix}${oldDir.slice(prefix.length)}`);
+        if (this.defaultDirectoryPaths.has(oldDir)) {
+          this.deletedDefaultDirs.add(oldDir);
+        }
+        const nextDir = `${targetPrefix}${oldDir.slice(prefix.length)}`;
+        this.directories.add(nextDir);
+        this.deletedDefaultDirs.delete(nextDir);
       }
+
+      this.syncManifestToStorage();
       return;
     }
 
@@ -755,26 +1166,106 @@ import coinSfx from '../../assets/sounds/coin.wav';
   }
 
   async move(sourcePath: string, destinationParentPath: string): Promise<void> {
+    this.ensureHydratedBeforeMutation();
     const normSource = PathResolver.normalize(sourcePath);
-    const normDestParent = PathResolver.normalize(destinationParentPath);
-    const filename = PathResolver.getFilename(normSource);
-    const newPath = normDestParent ? `${normDestParent}/${filename}` : filename;
-
-    await this.rename(normSource, filename);
-    // If target parent differs, update
-    const entry = this.files.get(PathResolver.getParent(normSource) ? `${PathResolver.getParent(normSource)}/${filename}` : filename);
-    if (entry && entry.asset.relativePath !== newPath) {
-      this.files.delete(entry.asset.relativePath);
-      this.registerVirtualFile(newPath, entry.blob, entry.asset.metadata);
+    if (!normSource || normSource === VIRTUAL_ROOT_FOLDER) {
+      throw new Error('Cannot move root or reserved virtual-root folder.');
     }
+
+    const normDestParent = PathResolver.normalize(destinationParentPath);
+    const itemName = PathResolver.getFilename(normSource);
+    const targetPath = normDestParent ? `${normDestParent}/${itemName}` : itemName;
+
+    if (targetPath === normSource) return;
+    if (normDestParent === normSource || normDestParent.startsWith(`${normSource}/`)) {
+      throw new Error(`Cannot move "${normSource}" into its own subtree.`);
+    }
+
+    if (normDestParent) {
+      await this.createDirectory(normDestParent);
+    }
+
+    const storage = getLocalStorageSafe();
+    const fileEntry = this.files.get(normSource);
+    if (fileEntry) {
+      this.files.delete(normSource);
+      this.removePersistedFileEntry(normSource, storage);
+      const moved = this.registerVirtualFile(targetPath, fileEntry.blob, fileEntry.asset.metadata);
+      await this.persistSingleFileToStorage(moved, moved.blob ?? fileEntry.blob);
+      return;
+    }
+
+    if (this.directories.has(normSource)) {
+      this.directories.delete(normSource);
+      if (this.defaultDirectoryPaths.has(normSource)) {
+        this.deletedDefaultDirs.add(normSource);
+      }
+      this.directories.add(targetPath);
+      this.deletedDefaultDirs.delete(targetPath);
+
+      const prefix = `${normSource}/`;
+      const targetPrefix = `${targetPath}/`;
+
+      const filesToMove: Array<{ oldPath: string; newPath: string; blob: Blob; meta?: Record<string, unknown> }> = [];
+      for (const [p, val] of this.files.entries()) {
+        if (p.startsWith(prefix)) {
+          filesToMove.push({
+            oldPath: p,
+            newPath: `${targetPrefix}${p.slice(prefix.length)}`,
+            blob: val.blob,
+            meta: val.asset.metadata,
+          });
+        }
+      }
+      for (const item of filesToMove) {
+        this.files.delete(item.oldPath);
+        this.removePersistedFileEntry(item.oldPath, storage);
+        const movedAsset = this.registerVirtualFile(item.newPath, item.blob, item.meta);
+        await this.persistSingleFileToStorage(movedAsset, movedAsset.blob ?? item.blob);
+      }
+
+      const dirsToMove: string[] = [];
+      for (const d of this.directories) {
+        if (d.startsWith(prefix)) {
+          dirsToMove.push(d);
+        }
+      }
+      for (const oldDir of dirsToMove) {
+        this.directories.delete(oldDir);
+        if (this.defaultDirectoryPaths.has(oldDir)) {
+          this.deletedDefaultDirs.add(oldDir);
+        }
+        const nextDir = `${targetPrefix}${oldDir.slice(prefix.length)}`;
+        this.directories.add(nextDir);
+        this.deletedDefaultDirs.delete(nextDir);
+      }
+
+      this.syncManifestToStorage();
+      return;
+    }
+
+    throw new Error(`Item to move does not exist: "${sourcePath}"`);
   }
 
   async delete(path: string, isDirectory = false): Promise<void> {
+    this.ensureHydratedBeforeMutation();
     const norm = PathResolver.normalize(path);
+    if (!norm) {
+      throw new Error('Cannot delete Real Root folder.');
+    }
+
+    const storage = getLocalStorageSafe();
+
     if (isDirectory) {
-      this.directories.delete(norm);
+      // Keep the virtual-root directory itself present while allowing clearing its contents
+      if (norm !== VIRTUAL_ROOT_FOLDER) {
+        this.directories.delete(norm);
+        if (this.defaultDirectoryPaths.has(norm)) {
+          this.deletedDefaultDirs.add(norm);
+        }
+      }
+
       const prefix = `${norm}/`;
-      // Delete child files
       const toDelete: string[] = [];
       for (const p of this.files.keys()) {
         if (p.startsWith(prefix)) {
@@ -783,8 +1274,9 @@ import coinSfx from '../../assets/sounds/coin.wav';
       }
       for (const p of toDelete) {
         this.files.delete(p);
+        this.removePersistedFileEntry(p, storage);
       }
-      // Delete child dirs
+
       const dirDelete: string[] = [];
       for (const d of this.directories) {
         if (d.startsWith(prefix)) {
@@ -793,10 +1285,16 @@ import coinSfx from '../../assets/sounds/coin.wav';
       }
       for (const d of dirDelete) {
         this.directories.delete(d);
+        if (this.defaultDirectoryPaths.has(d)) {
+          this.deletedDefaultDirs.add(d);
+        }
       }
     } else {
       this.files.delete(norm);
+      this.removePersistedFileEntry(norm, storage);
     }
+
+    this.syncManifestToStorage();
   }
 
   async exportFile(path: string): Promise<Blob> {

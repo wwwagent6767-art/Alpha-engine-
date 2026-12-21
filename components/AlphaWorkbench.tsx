@@ -92,9 +92,19 @@ export default function AlphaWorkbench() {
   const [lastCompileMs, setLastCompileMs] = useState<number | null>(null);
   const [executedFiles, setExecutedFiles] = useState<string[]>([]);
   const [assetImportCount, setAssetImportCount] = useState<number>(0);
+  const [isSavingFile, setIsSavingFile] = useState<boolean>(false);
+  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isCompilingRef = useRef<boolean>(false);
+
+  // Hydrate persisted localStorage files/folders cleanly on client mount
+  useEffect(() => {
+    projectAssetHub.hydrateFromStorage().catch((err) => {
+      console.warn('[Alpha Files] Failed to hydrate persisted workspace:', err);
+    });
+  }, []);
 
   // Close fullscreen Asset Explorer on Escape
   useEffect(() => {
@@ -113,6 +123,9 @@ export default function AlphaWorkbench() {
     return () => {
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
+      }
+      if (saveFeedbackTimerRef.current) {
+        clearTimeout(saveFeedbackTimerRef.current);
       }
     };
   }, []);
@@ -169,6 +182,42 @@ export default function AlphaWorkbench() {
     const preset = ALPHA_PRESETS.find((p) => p.id === activePresetId) ?? ALPHA_PRESETS[0];
     handleSelectPreset(preset);
   }, [activePresetId, handleSelectPreset]);
+
+  const handleSaveFile = useCallback(
+    async (targetRelativePath?: string): Promise<boolean> => {
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      const rawTarget = (targetRelativePath || activeFilePath || `virtual-root/${activePresetId || 'scene'}.ts`).trim();
+      const targetPath = PathResolver.normalize(rawTarget);
+      if (!targetPath) {
+        setRuntimeError('Invalid file path for saving.');
+        return false;
+      }
+
+      setIsSavingFile(true);
+      setRuntimeError(null);
+      try {
+        await projectAssetHub.writeTextFile(targetPath, code);
+        setActiveFilePath(targetPath);
+        projectAssetHub.setActiveScriptDirectory(PathResolver.getParent(targetPath));
+        setSaveFeedback(`Saved ${PathResolver.getFilename(targetPath)}`);
+        if (saveFeedbackTimerRef.current) clearTimeout(saveFeedbackTimerRef.current);
+        saveFeedbackTimerRef.current = setTimeout(() => setSaveFeedback(null), 2500);
+        return true;
+      } catch (err) {
+        setRuntimeError(
+          err instanceof Error ? err.message : `Failed to save "${targetPath}" to localStorage.`
+        );
+        return false;
+      } finally {
+        setIsSavingFile(false);
+      }
+    },
+    [activeFilePath, activePresetId, code]
+  );
 
   const handleCompileAndRun = useCallback(
     async (overrideEntryPath?: string, overrideCode?: string) => {
@@ -867,6 +916,9 @@ export default function AlphaWorkbench() {
                 onCodeChange={handleCodeChange}
                 onSelectPreset={handleSelectPreset}
                 onCloseFile={handleCloseActiveFile}
+                onSaveFile={handleSaveFile}
+                isSavingFile={isSavingFile}
+                saveFeedback={saveFeedback}
                 onCompileAndRun={() => handleCompileAndRun()}
                 isCompiling={isCompiling}
                 diagnostics={diagnostics}

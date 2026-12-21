@@ -34,6 +34,7 @@ interface ProjectFilesSidebarProps {
 const RUNNABLE_EXTS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs']);
 const DEFAULT_EXPANDED = new Set([
   '',
+  'virtual-root',
   'scenes',
   'scenes/folderA',
   'scenes/folderB',
@@ -91,6 +92,10 @@ export default function ProjectFilesSidebar({
   useEffect(() => {
     const registry = projectAssetHub.registry;
     const unsubscribe = registry.subscribe(() => {
+      setAssets(registry.getAllAssets());
+      setDirectories(registry.getAllDirectories());
+    });
+    projectAssetHub.hydrateFromStorage().then(() => {
       setAssets(registry.getAllAssets());
       setDirectories(registry.getAllDirectories());
     });
@@ -190,6 +195,7 @@ export default function ProjectFilesSidebar({
 
   const renderNode = (node: DirectoryNode, depth: number): React.ReactNode => {
     const isRoot = node.path === '';
+    const isVirtualRoot = node.path === 'virtual-root';
     const isExpanded = isRoot || expandedDirs.has(node.path);
     const padLeft = isRoot ? 8 : depth * 12 + 8;
 
@@ -208,11 +214,16 @@ export default function ProjectFilesSidebar({
                 <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               )}
               {isExpanded ? (
-                <FolderOpen className="w-3.5 h-3.5 text-cyan-400/90 shrink-0" />
+                <FolderOpen className={`w-3.5 h-3.5 shrink-0 ${isVirtualRoot ? 'text-indigo-400' : 'text-cyan-400/90'}`} />
               ) : (
-                <Folder className="w-3.5 h-3.5 text-cyan-400/80 shrink-0" />
+                <Folder className={`w-3.5 h-3.5 shrink-0 ${isVirtualRoot ? 'text-indigo-400' : 'text-cyan-400/80'}`} />
               )}
               <span className="truncate font-medium">{node.name}</span>
+              {isVirtualRoot && (
+                <span className="text-[9px] font-mono uppercase px-1 rounded bg-indigo-950 text-indigo-300 border border-indigo-800/70 shrink-0">
+                  virtual
+                </span>
+              )}
             </div>
             <div className="hidden group-hover:flex items-center gap-0.5 shrink-0">
               <button
@@ -382,8 +393,8 @@ export default function ProjectFilesSidebar({
         <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
-            title="New script file"
-            onClick={() => startCreate('file', 'scenes')}
+            title="New script file in virtual-root"
+            onClick={() => startCreate('file', 'virtual-root')}
             className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-sky-300 transition-colors"
           >
             <FilePlus2 className="w-3.5 h-3.5" />

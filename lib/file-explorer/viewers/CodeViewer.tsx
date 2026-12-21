@@ -8,6 +8,7 @@ interface CodeViewerProps {
   asset: AssetFile;
   readFile: (path: string) => Promise<Blob>;
   writeFile?: (path: string, content: string) => Promise<void>;
+  onRegisterSave?: (handler: (() => Promise<void>) | null) => void;
   onNavigatePrev?: () => void;
   onNavigateNext?: () => void;
 }
@@ -16,6 +17,7 @@ export const CodeViewer: React.FC<CodeViewerProps> = ({
   asset,
   readFile,
   writeFile,
+  onRegisterSave,
   onNavigatePrev,
   onNavigateNext,
 }) => {
@@ -72,7 +74,7 @@ export const CodeViewer: React.FC<CodeViewerProps> = ({
     setSaveSuccess(false);
   };
 
-  const handleSave = async () => {
+  const handleSave = React.useCallback(async () => {
     if (!writeFile) return;
     setIsSaving(true);
     setError(null);
@@ -86,6 +88,21 @@ export const CodeViewer: React.FC<CodeViewerProps> = ({
       setError(err instanceof Error ? err.message : 'Failed to save changes');
     } finally {
       setIsSaving(false);
+    }
+  }, [asset.relativePath, code, writeFile]);
+
+  useEffect(() => {
+    if (!onRegisterSave) return;
+    onRegisterSave(handleSave);
+    return () => {
+      onRegisterSave(null);
+    };
+  }, [onRegisterSave, handleSave]);
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      handleSave();
     }
   };
 
@@ -178,18 +195,19 @@ export const CodeViewer: React.FC<CodeViewerProps> = ({
             )}
           </button>
 
-          {/* Save Button */}
+          {/* Save File Button */}
           {writeFile && (
             <button
               onClick={handleSave}
-              disabled={!isModified || isSaving}
+              disabled={isSaving}
+              title="Save File permanently to Local Storage (Ctrl+S)"
               className={`px-2.5 py-1 rounded text-xs font-medium flex items-center gap-1 transition-all ${
                 isModified
                   ? 'bg-cyan-600 hover:bg-cyan-500 text-white shadow-sm'
-                  : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'
               }`}
             >
-              {isSaving ? 'Saving...' : 'Save'}
+              {isSaving ? 'Saving...' : 'Save File'}
             </button>
           )}
 
@@ -246,6 +264,7 @@ export const CodeViewer: React.FC<CodeViewerProps> = ({
           ref={textareaRef}
           value={code}
           onChange={handleCodeChange}
+          onKeyDown={handleEditorKeyDown}
           onScroll={handleScroll}
           readOnly={isReadOnly}
           spellCheck={false}
