@@ -30,6 +30,15 @@ function computeCrc32(data: Uint8Array): number {
 export class ZipArchiveBuilder {
   private files: Array<{ name: string; bytes: Uint8Array; modTime: Date }> = [];
 
+  public addTextFile(path: string, content: string, modTime = new Date()): void {
+    const encoder = new TextEncoder();
+    this.files.push({
+      name: path.replace(/^\/+/, ''),
+      bytes: encoder.encode(content),
+      modTime,
+    });
+  }
+
   public async addFile(path: string, blobOrBytes: Blob | Uint8Array, modTime = new Date()): Promise<void> {
     let bytes: Uint8Array;
     if (blobOrBytes instanceof Blob) {
@@ -53,8 +62,8 @@ export class ZipArchiveBuilder {
       const crc = computeCrc32(data);
       const size = data.length;
 
-      // Convert date/time to MS-DOS format
-      const year = file.modTime.getFullYear();
+      // Convert date/time to MS-DOS format (clamped to valid DOS year range >= 1980)
+      const year = Math.max(1980, file.modTime.getFullYear());
       const month = file.modTime.getMonth() + 1;
       const day = file.modTime.getDate();
       const hours = file.modTime.getHours();
@@ -69,7 +78,7 @@ export class ZipArchiveBuilder {
       const lhView = new DataView(localHeader.buffer);
       lhView.setUint32(0, 0x04034b50, true); // Local file header signature
       lhView.setUint16(4, 20, true);         // Version needed to extract (2.0)
-      lhView.setUint16(6, 0, true);          // General purpose bit flag
+      lhView.setUint16(6, 0x0800, true);     // UTF-8 filename flag
       lhView.setUint16(8, 0, true);          // Compression method (0 = uncompressed stored)
       lhView.setUint16(10, dosTime, true);   // Last mod file time
       lhView.setUint16(12, dosDate, true);   // Last mod file date
@@ -89,7 +98,7 @@ export class ZipArchiveBuilder {
       chView.setUint32(0, 0x02014b50, true); // Central directory file header signature
       chView.setUint16(4, 20, true);         // Version made by
       chView.setUint16(6, 20, true);         // Version needed to extract
-      chView.setUint16(8, 0, true);          // General purpose bit flag
+      chView.setUint16(8, 0x0800, true);     // UTF-8 filename flag
       chView.setUint16(10, 0, true);         // Compression method
       chView.setUint16(12, dosTime, true);   // Last mod file time
       chView.setUint16(14, dosDate, true);   // Last mod file date
@@ -128,16 +137,45 @@ export class ZipArchiveBuilder {
     eocdView.setUint32(16, centralDirOffset, true);  // Offset of start of central directory
     eocdView.setUint16(20, 0, true);         // Comment length
 
+    const toSlice = (u8: Uint8Array): ArrayBuffer =>
+      u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+        ? (u8.buffer as ArrayBuffer)
+        : u8.slice().buffer;
+
     const allParts: BlobPart[] = [];
     for (const h of localHeaders) {
-      allParts.push(h.buffer as ArrayBuffer);
+      allParts.push(toSlice(h));
     }
     for (const c of centralHeaders) {
-      allParts.push(c.buffer as ArrayBuffer);
+      allParts.push(toSlice(c));
     }
-    allParts.push(eocd.buffer as ArrayBuffer);
+    allParts.push(toSlice(eocd));
     return new Blob(allParts, { type: 'application/zip' });
   }
+}
+
+export interface StandaloneExportResult {
+  ok: boolean;
+  archiveName: string;
+  warning: string;
+  stats: {
+    totalTextFiles: number;
+    engineModules: number;
+    inkModules: number;
+    userCodeFiles: number;
+    assetCount: number;
+  };
+}
+
+export interface StandaloneExportParams {
+  mode: 'project' | 'library';
+  projectName: string;
+  entryPath?: string;
+  entryCode?: string;
+  codeFiles?: Record<string, string>;
+  assets?: AssetFile[];
+  readAssetBlob?: (path: string) => Promise<Blob>;
+  includeAssets?: boolean;
 }
 
 export class FileExporter {
@@ -168,6 +206,8 @@ export class FileExporter {
 
   /**
    * Bundles multiple assets into a standard .zip archive and triggers download.
+   * When exporting from Asset Explorer, injects an explicit ALPHA_DEPENDENCY_WARNING.txt
+   * reminding users to keep the Alpha Engine library when running outside the playground.
    */
   static async exportZip(
     assets: AssetFile[],
@@ -175,11 +215,100 @@ export class FileExporter {
     archiveName = 'project-assets.zip'
   ): Promise<void> {
     const zip = new ZipArchiveBuilder();
+    zip.addTextFile(
+      'ALPHA_DEPENDENCY_WARNING.txt',
+      [
+        'WARNING: RAW ASSET ARCHIVE',
+        'This ZIP contains only raw project files/assets from the Alpha Asset Explorer.',
+        'If these scripts import from "alpha" or "alpha-engine", use the "Export Project ZIP"',
+        'button instead so the standalone ./alpha-engine library dependency and browser ESM build',
+        'are bundled automatically.',
+      ].join('\n')
+    );
     for (const asset of assets) {
       const blob = asset.blob || (await readFileFn(asset.relativePath));
       await zip.addFile(asset.relativePath, blob, new Date(asset.lastModified));
     }
     const zipBlob = zip.generateZipBlob();
     FileExporter.downloadBlob(zipBlob, archiveName);
+  }
+
+  /**
+   * Calls the backend /api/export bundler to package Alpha Engine as a real standalone
+   * library dependency (`./alpha-engine`) + precompiled browser ESM (`./dist/`) +
+   * Vite/TypeScript configs + all user scripts & binary assets into one runnable ZIP.
+   */
+  static async exportStandaloneProject(params: StandaloneExportParams): Promise<StandaloneExportResult> {
+    const includeAssets = params.includeAssets !== false;
+    const assetList = includeAssets ? (params.assets ?? []) : [];
+
+    const res = await fetch('/api/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: params.mode,
+        projectName: params.projectName,
+        entryPath: params.entryPath,
+        entryCode: params.entryCode,
+        codeFiles: params.codeFiles ?? {},
+        assetPaths: assetList.map((a) => a.relativePath),
+        includeAssets,
+      }),
+    });
+
+    const data = (await res.json()) as {
+      ok: boolean;
+      error?: string;
+      diagnostics?: Array<{ file: string; line: number; column: number; code: number; message: string }>;
+      projectName?: string;
+      warning?: string;
+      files?: Record<string, string>;
+      binaryAssetPaths?: string[];
+      stats?: StandaloneExportResult['stats'];
+    };
+
+    if (!res.ok || !data.ok || !data.files) {
+      const diagText = data.diagnostics?.length
+        ? '\n' + data.diagnostics.map((d) => `${d.file} (${d.line}:${d.column}): ${d.message}`).join('\n')
+        : '';
+      throw new Error((data.error || `Export failed (HTTP ${res.status}).`) + diagText);
+    }
+
+    const zip = new ZipArchiveBuilder();
+    const rootFolder = data.projectName || params.projectName || 'alpha-project';
+
+    for (const [relPath, textContent] of Object.entries(data.files)) {
+      zip.addTextFile(`${rootFolder}/${relPath}`, textContent);
+    }
+
+    // Merge real binary/media blobs directly into the exported ZIP root (matching manifest URLs)
+    if (params.mode === 'project' && includeAssets && params.readAssetBlob && assetList.length > 0) {
+      for (const asset of assetList) {
+        try {
+          const blob = asset.blob || (await params.readAssetBlob(asset.relativePath));
+          await zip.addFile(`${rootFolder}/${asset.relativePath}`, blob, new Date(asset.lastModified));
+        } catch (err) {
+          console.warn(`[Alpha Export] Skipped unreadable asset "${asset.relativePath}":`, err);
+        }
+      }
+    }
+
+    const archiveName =
+      params.mode === 'library' ? 'alpha-engine-library.zip' : `${rootFolder}-standalone.zip`;
+    const zipBlob = zip.generateZipBlob();
+    FileExporter.downloadBlob(zipBlob, archiveName);
+
+    return {
+      ok: true,
+      archiveName,
+      warning: data.warning ?? '',
+      stats: data.stats ?? {
+        totalTextFiles: Object.keys(data.files).length,
+        engineModules: 0,
+        inkModules: 0,
+        userCodeFiles: 0,
+        assetCount: assetList.length,
+      },
+    };
   }
 }

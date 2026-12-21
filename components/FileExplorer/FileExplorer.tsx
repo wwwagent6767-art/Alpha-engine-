@@ -449,7 +449,60 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
   };
 
   const handleExportZip = async () => {
-    await FileExporter.exportZip(assets, handleReadFile, 'project-assets.zip');
+    try {
+      const codeAssets = assets.filter((a) =>
+        ['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'json'].includes((a.extension || '').toLowerCase())
+      );
+      const runnableScripts = codeAssets.filter((a) =>
+        ['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'].includes((a.extension || '').toLowerCase())
+      );
+      const mediaAssets = assets.filter(
+        (a) => !['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'json'].includes((a.extension || '').toLowerCase())
+      );
+
+      if (runnableScripts.length > 0) {
+        const preferredEntry =
+          (activeAsset && runnableScripts.some((s) => s.id === activeAsset.id)
+            ? activeAsset
+            : runnableScripts.find((s) => /(^|\/)(main|scene|index|game)\.(ts|tsx|js|jsx)$/i.test(s.relativePath)) ??
+              runnableScripts[0]);
+
+        const codeFiles: Record<string, string> = {};
+        for (const ca of codeAssets) {
+          try {
+            const blob = ca.blob || (await handleReadFile(ca.relativePath));
+            codeFiles[ca.relativePath] = await blob.text();
+          } catch {
+            // Skip unreadable text file
+          }
+        }
+
+        const entryCode = codeFiles[preferredEntry.relativePath] ?? '';
+        const res = await FileExporter.exportStandaloneProject({
+          mode: 'project',
+          projectName: 'alpha-project',
+          entryPath: preferredEntry.relativePath,
+          entryCode,
+          codeFiles,
+          assets: mediaAssets,
+          readAssetBlob: handleReadFile,
+          includeAssets: true,
+        });
+        showStatus(
+          'success',
+          `Exported ${res.archiveName} (WARNING: depends on bundled ./alpha-engine library folder)`
+        );
+        return;
+      }
+
+      await FileExporter.exportZip(assets, handleReadFile, 'project-assets.zip');
+      showStatus(
+        'success',
+        'Exported project-assets.zip (WARNING: raw assets only — no scripts found)'
+      );
+    } catch (err) {
+      showStatus('error', err instanceof Error ? err.message : 'Failed to export ZIP archive');
+    }
   };
 
   // Interactive Test Runner
@@ -616,7 +669,7 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({
           <button
             onClick={handleExportZip}
             className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center gap-1"
-            title="Export All Assets as PKZip Archive"
+            title="Export standalone project ZIP with ./alpha-engine bundled as a local library dependency (do not delete ./alpha-engine)"
           >
             <svg className="w-3.5 h-3.5 text-amber-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />

@@ -22,6 +22,7 @@ import {
   FolderOpen,
   PanelLeftOpen,
   X,
+  Download,
 } from 'lucide-react';
 import * as alphaRuntime from '@/lib/alpha';
 import * as inkAndBonesRuntime from '@sero-ai/ink-and-bones';
@@ -44,6 +45,7 @@ import RigPanel from './RigPanel';
 import ApiReferencePanel from './ApiReferencePanel';
 import ProjectFilesSidebar from './ProjectFilesSidebar';
 import { FileExplorer } from './FileExplorer/FileExplorer';
+import ExportProjectModal from './ExportProjectModal';
 
 type DeckTab = 'code' | 'assets' | 'laws' | 'rig' | 'objects' | 'api';
 
@@ -94,6 +96,7 @@ export default function AlphaWorkbench() {
   const [assetImportCount, setAssetImportCount] = useState<number>(0);
   const [isSavingFile, setIsSavingFile] = useState<boolean>(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -630,7 +633,20 @@ export default function AlphaWorkbench() {
           </button>
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setIsExportModalOpen(true);
+            }}
+            title="Export standalone ZIP using Alpha as a bundled ./alpha-engine library dependency"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-200 hover:text-amber-100 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5 text-amber-400" />
+            <span>Export ZIP</span>
+          </button>
+
           <button
             type="button"
             onClick={(e) => {
@@ -992,6 +1008,14 @@ export default function AlphaWorkbench() {
           </div>
         </div>
       )}
+
+      <ExportProjectModal
+        open={isExportModalOpen}
+        onClose={() => setIsExportModalOpen(false)}
+        activePresetId={activePresetId}
+        activeFilePath={activeFilePath}
+        code={code}
+      />
     </div>
   );
 }

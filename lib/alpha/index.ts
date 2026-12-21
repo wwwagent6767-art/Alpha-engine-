@@ -167,6 +167,29 @@ export {
 export type { Box2DWorldOptions, Box2DRenderOptions } from './box2d';
 
 export {
+  createBox,
+  createCircle,
+  createCapsule,
+  createPolygon,
+  createSoftBlob,
+  createSoftGrid,
+  createSoftRope,
+  createVortex,
+  createAttractor,
+  createRepulsor,
+  createDirectionalField,
+  createFluidRegion,
+  createParticles,
+  explodeAt,
+  spawnToolObject,
+  spawn,
+} from './builders';
+export type { AlphaTool, SpawnableObjectTool } from './builders';
+
+export { mountAlpha } from './runtime';
+export type { AlphaRuntimeOptions, AlphaRuntimeHandle } from './runtime';
+
+export {
   resolveAsset,
   listAssets,
   getImageSync,
