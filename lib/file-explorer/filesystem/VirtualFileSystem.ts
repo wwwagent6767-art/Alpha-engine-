@@ -746,11 +746,25 @@ export class VirtualFileSystem implements FileSystemAdapter {
       new Blob([levelDataJson], { type: 'application/json' })
     );
 
+    const physicsTs = `/**
+ * Physics Module Re-exports
+ * Exposes core Alpha physics classes, vector math, and engine utilities.
+ */
+export * from 'alpha';
+export { Vec2 as Vector2 } from 'alpha';
+export type { IVec2 as IVector2 } from 'alpha';
+`;
+    seedFile(
+      'src/physics.ts',
+      new Blob([physicsTs], { type: 'text/typescript' }),
+      { lineCount: physicsTs.split('\n').length }
+    );
+
     const characterControllerTs = `/**
  * Physics Character Controller
  * Synthesized Game Engine source script
  */
-import { RigidBody, Vector2 } from './physics';
+import { RigidBody, Vector2 } from 'alpha';
 
 export class PlayerBirdController {
   private body: RigidBody;

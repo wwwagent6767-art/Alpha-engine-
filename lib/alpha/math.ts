@@ -454,3 +454,6 @@ export function computePolygonInertia(vertices: IVec2[], mass: number): number {
   const inertia = (safeMass / 6) * (numerator / denominator);
   return Number.isFinite(inertia) && inertia > 1e-4 ? inertia : safeMass * 100;
 }
+
+export { Vec2 as Vector2 };
+export type { IVec2 as IVector2 };

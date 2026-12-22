@@ -49,18 +49,28 @@ function isDirectUrl(ref: string): boolean {
   return DIRECT_URL_PREFIXES.some((prefix) => trimmed.startsWith(prefix));
 }
 
-function normalizePosix(raw: string): string {
+function normalizePosixSafe(raw: string): { path: string; escaped: boolean } {
   const cleaned = raw.replace(/\\\\/g, '/').trim().replace(/^\\/+/, '');
   const out: string[] = [];
   for (const seg of cleaned.split('/')) {
     if (!seg || seg === '.') continue;
     if (seg === '..') {
-      if (out.length > 0) out.pop();
+      if (out.length === 0) {
+        return { path: '', escaped: true };
+      }
+      out.pop();
       continue;
+    }
+    if (seg.includes('\\0')) {
+      return { path: '', escaped: true };
     }
     out.push(seg);
   }
-  return out.join('/');
+  return { path: out.join('/'), escaped: false };
+}
+
+function normalizePosix(raw: string): string {
+  return normalizePosixSafe(raw).path;
 }
 
 function getExt(path: string): string {
@@ -94,9 +104,23 @@ function detectMimeType(ext: string): string {
     case 'gif': return 'image/gif';
     case 'webp': return 'image/webp';
     case 'svg': return 'image/svg+xml';
+    case 'bmp': return 'image/bmp';
+    case 'ico': return 'image/x-icon';
+    case 'avif': return 'image/avif';
     case 'wav': return 'audio/wav';
     case 'mp3': return 'audio/mpeg';
     case 'ogg': return 'audio/ogg';
+    case 'm4a': return 'audio/mp4';
+    case 'aac': return 'audio/aac';
+    case 'flac': return 'audio/flac';
+    case 'weba':
+    case 'webm': return 'audio/webm';
+    case 'opus': return 'audio/opus';
+    case 'woff': return 'font/woff';
+    case 'woff2': return 'font/woff2';
+    case 'ttf': return 'font/ttf';
+    case 'otf': return 'font/otf';
+    case 'eot': return 'application/vnd.ms-fontobject';
     case 'json': return 'application/json';
     default: return 'application/octet-stream';
   }
@@ -108,12 +132,16 @@ function encodeAssetUrl(relPath: string, baseUrl: string): string {
     .map((seg) => encodeURIComponent(seg))
     .join('/');
   const cleanBase = baseUrl.replace(/\\/+$/, '');
-  return cleanBase ? \`\${cleanBase}/\${encodedPath}\` : \`./\${encodedPath}\`;
+  if (!cleanBase || cleanBase === '.') {
+    return \`./\${encodedPath}\`;
+  }
+  return \`\${cleanBase}/\${encodedPath}\`;
 }
 
 // Standalone registry state
-let assetBaseUrl = '';
+let assetBaseUrl = '.';
 let activeScriptDir = '';
+let hasRegisteredManifest = false;
 const registeredAssets = new Map<string, AssetFile>();
 const imageCache = new Map<string, { url: string; img: HTMLImageElement; loaded: boolean; failed: boolean }>();
 const activeAudioById = new Map<string, HTMLAudioElement>();
@@ -148,6 +176,14 @@ export function setActiveScriptDirectory(dir: string): void {
   activeScriptDir = normalizePosix(dir);
 }
 
+export function getAssetBaseUrl(): string {
+  return assetBaseUrl;
+}
+
+export function getActiveScriptDirectory(): string {
+  return activeScriptDir;
+}
+
 /**
  * Registers project asset paths (from \`alpha-assets-manifest.json\` or custom URLs)
  * so \`resolveAsset()\`, \`getImageSync()\`, \`playAudio()\`, and \`world.listAssets()\` work identically
@@ -157,13 +193,15 @@ export function registerAssets(
   entries: Array<string | Partial<AssetFile> & { relativePath: string }>,
   baseUrl?: string
 ): void {
+  hasRegisteredManifest = true;
   if (baseUrl !== undefined) {
     assetBaseUrl = baseUrl;
   }
   for (const item of entries) {
     const rawPath = typeof item === 'string' ? item : item.relativePath;
-    const norm = normalizePosix(rawPath);
-    if (!norm) continue;
+    const normCheck = normalizePosixSafe(rawPath);
+    if (normCheck.escaped || !normCheck.path) continue;
+    const norm = normCheck.path;
     const ext = typeof item === 'string' ? getExt(norm) : (item.extension ?? getExt(norm));
     const name = typeof item === 'string' ? getBaseName(norm) : (item.name ?? getBaseName(norm));
     const url =
@@ -187,6 +225,7 @@ export function registerAssets(
 }
 
 export function clearRegisteredAssets(): void {
+  hasRegisteredManifest = false;
   registeredAssets.clear();
   imageCache.clear();
 }
@@ -204,7 +243,11 @@ export function resolveAsset(ref: string): ResolvedMediaAsset {
     activeScriptDir && (trimmed.startsWith('./') || trimmed.startsWith('../'))
       ? \`\${activeScriptDir}/\${trimmed}\`
       : trimmed;
-  const norm = normalizePosix(candidateRaw);
+  const normResult = normalizePosixSafe(candidateRaw);
+  if (normResult.escaped || !normResult.path) {
+    return { ok: false, ref: trimmed, url: null, reason: 'not_found' };
+  }
+  const norm = normResult.path;
 
   const exact = registeredAssets.get(norm);
   if (exact) {
@@ -249,7 +292,12 @@ export function resolveAsset(ref: string): ResolvedMediaAsset {
     return { ok: false, ref: trimmed, url: null, reason: 'ambiguous', candidates: matches };
   }
 
-  // Fallback: treat as relative URL on disk so external static files still load seamlessly
+  // When an exported manifest was registered, report missing assets accurately
+  if (hasRegisteredManifest) {
+    return { ok: false, ref: trimmed, url: null, reason: 'not_found' };
+  }
+
+  // Library-only fallback before registerAssets() is called
   return {
     ok: true,
     ref: trimmed,

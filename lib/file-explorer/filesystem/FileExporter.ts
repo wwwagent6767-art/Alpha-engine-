@@ -1,4 +1,33 @@
 import type { AssetFile } from '../types/AssetTypes';
+import type {
+  ExportedSceneSummary,
+  ExportPipelineReport,
+} from '../../export/exportPipeline';
+import {
+  generateWorkspaceLauncherHtml,
+  type WorkspaceProjectEntry,
+} from '../../export/standaloneTemplates';
+import {
+  readInstalledEngineMeta,
+  readTextFileFromDir,
+  setLastExportedEngineInfo,
+  writeBlobFileToDir,
+  writeTextFileToDir,
+} from '../../export/workspaceDirStore';
+
+function assertSafeRelativeExportPath(rawPath: string): string {
+  const cleaned = rawPath.replace(/\\/g, '/').trim().replace(/^\/+/, '');
+  if (!cleaned || cleaned.includes('\0') || /^[A-Za-z]:/.test(cleaned)) {
+    throw new Error(`Unsafe export path rejected: "${rawPath}"`);
+  }
+  const segs = cleaned.split('/');
+  for (const seg of segs) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error(`Unsafe path traversal segment in export path: "${rawPath}"`);
+    }
+  }
+  return cleaned;
+}
 
 /**
  * Fast in-memory CRC-32 table computation for zip file headers.
@@ -156,26 +185,46 @@ export class ZipArchiveBuilder {
 
 export interface StandaloneExportResult {
   ok: boolean;
+  mode: 'project' | 'library' | 'workspace';
+  writtenToDirectory?: string;
   archiveName: string;
   warning: string;
+  engineVersion: string;
+  engineFingerprint: string;
+  engineUpToDate: boolean;
+  engineFilesIncluded: boolean;
+  scenes?: ExportedSceneSummary[];
+  pipelineReport?: ExportPipelineReport;
+  verifiedExports: {
+    checkedFiles: number;
+    missingExports: number;
+    exportedSymbolsCount: number;
+  };
   stats: {
     totalTextFiles: number;
     engineModules: number;
     inkModules: number;
+    box2dExports: number;
     userCodeFiles: number;
+    sceneCount?: number;
     assetCount: number;
+    engineBytesSkipped: number;
   };
 }
 
 export interface StandaloneExportParams {
-  mode: 'project' | 'library';
+  mode: 'project' | 'library' | 'workspace';
   projectName: string;
   entryPath?: string;
   entryCode?: string;
+  selectedScenes?: string[];
   codeFiles?: Record<string, string>;
   assets?: AssetFile[];
   readAssetBlob?: (path: string) => Promise<Blob>;
   includeAssets?: boolean;
+  knownEngineFingerprint?: string;
+  forceIncludeEngine?: boolean;
+  targetDirHandle?: FileSystemDirectoryHandle | null;
 }
 
 export class FileExporter {
@@ -235,12 +284,27 @@ export class FileExporter {
 
   /**
    * Calls the backend /api/export bundler to package Alpha Engine as a real standalone
-   * library dependency (`./alpha-engine`) + precompiled browser ESM (`./dist/`) +
-   * Vite/TypeScript configs + all user scripts & binary assets into one runnable ZIP.
+   * library dependency (`./alpha-engine` or shared `../alpha-engine`) with pre-flight
+   * AST export verification. Supports direct local root folder syncing so `alpha-engine/`
+   * is written ONCE and skipped on every subsequent project export.
    */
   static async exportStandaloneProject(params: StandaloneExportParams): Promise<StandaloneExportResult> {
     const includeAssets = params.includeAssets !== false;
     const assetList = includeAssets ? (params.assets ?? []) : [];
+
+    // If syncing directly to a chosen local workspace root folder, check the installed engine hash on disk
+    let effectiveKnownFingerprint = params.knownEngineFingerprint ?? '';
+    if (
+      params.mode === 'workspace' &&
+      params.targetDirHandle &&
+      !params.forceIncludeEngine &&
+      !effectiveKnownFingerprint
+    ) {
+      const installed = await readInstalledEngineMeta(params.targetDirHandle);
+      if (installed?.fingerprint) {
+        effectiveKnownFingerprint = installed.fingerprint;
+      }
+    }
 
     const res = await fetch('/api/export', {
       method: 'POST',
@@ -250,20 +314,36 @@ export class FileExporter {
         projectName: params.projectName,
         entryPath: params.entryPath,
         entryCode: params.entryCode,
+        selectedScenes: params.selectedScenes,
         codeFiles: params.codeFiles ?? {},
-        assetPaths: assetList.map((a) => a.relativePath),
+        assetPaths: assetList.map((a) => assertSafeRelativeExportPath(a.relativePath)),
         includeAssets,
+        knownEngineFingerprint: effectiveKnownFingerprint,
+        forceIncludeEngine: Boolean(params.forceIncludeEngine),
       }),
     });
 
     const data = (await res.json()) as {
       ok: boolean;
       error?: string;
+      failedStage?: string;
       diagnostics?: Array<{ file: string; line: number; column: number; code: number; message: string }>;
       projectName?: string;
+      entryPath?: string;
+      engineVersion?: string;
+      engineFingerprint?: string;
+      engineUpToDate?: boolean;
+      engineFilesIncluded?: boolean;
       warning?: string;
       files?: Record<string, string>;
+      engineFiles?: Record<string, string>;
+      workspaceFiles?: Record<string, string>;
+      workspaceReadme?: string;
       binaryAssetPaths?: string[];
+      runtimeJsonAssetPaths?: string[];
+      scenes?: ExportedSceneSummary[];
+      pipelineReport?: ExportPipelineReport;
+      verifiedExports?: StandaloneExportResult['verifiedExports'];
       stats?: StandaloneExportResult['stats'];
     };
 
@@ -271,44 +351,242 @@ export class FileExporter {
       const diagText = data.diagnostics?.length
         ? '\n' + data.diagnostics.map((d) => `${d.file} (${d.line}:${d.column}): ${d.message}`).join('\n')
         : '';
-      throw new Error((data.error || `Export failed (HTTP ${res.status}).`) + diagText);
+      const prefix = data.failedStage ? `[${data.failedStage}] ` : '';
+      throw new Error(prefix + (data.error || `Export failed (HTTP ${res.status}).`) + diagText);
     }
 
-    const zip = new ZipArchiveBuilder();
-    const rootFolder = data.projectName || params.projectName || 'alpha-project';
+    const rootFolder = assertSafeRelativeExportPath(data.projectName || params.projectName || 'alpha-project');
+    const engineVersion = data.engineVersion ?? '1.1.0';
+    const engineFingerprint = data.engineFingerprint ?? '';
+    const engineFilesIncluded = data.engineFilesIncluded !== false;
+    const engineUpToDate = Boolean(data.engineUpToDate);
+    const engineFiles = data.engineFiles ?? {};
+    const verifiedExports = data.verifiedExports ?? {
+      checkedFiles: 0,
+      missingExports: 0,
+      exportedSymbolsCount: 0,
+    };
+    const stats = data.stats ?? {
+      totalTextFiles: Object.keys(data.files).length,
+      engineModules: 0,
+      inkModules: 0,
+      box2dExports: 0,
+      userCodeFiles: 0,
+      sceneCount: data.scenes?.length ?? 1,
+      assetCount: assetList.length,
+      engineBytesSkipped: 0,
+    };
 
-    for (const [relPath, textContent] of Object.entries(data.files)) {
-      zip.addTextFile(`${rootFolder}/${relPath}`, textContent);
+    const readRequiredAssetBlob = async (asset: AssetFile): Promise<Blob> => {
+      if (asset.blob) return asset.blob;
+      if (!params.readAssetBlob) {
+        throw new Error(`No binary reader supplied for asset "${asset.relativePath}".`);
+      }
+      try {
+        return await params.readAssetBlob(asset.relativePath);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Failed to package required asset "${asset.relativePath}": ${msg}`);
+      }
+    };
+
+    // Remember engine fingerprint in localStorage whenever engine files are delivered
+    if (engineFingerprint && (engineFilesIncluded || params.mode === 'project' || params.mode === 'library')) {
+      setLastExportedEngineInfo(engineFingerprint, engineVersion);
     }
 
-    // Merge real binary/media blobs directly into the exported ZIP root (matching manifest URLs)
-    if (params.mode === 'project' && includeAssets && params.readAssetBlob && assetList.length > 0) {
-      for (const asset of assetList) {
-        try {
-          const blob = asset.blob || (await params.readAssetBlob(asset.relativePath));
-          await zip.addFile(`${rootFolder}/${asset.relativePath}`, blob, new Date(asset.lastModified));
-        } catch (err) {
-          console.warn(`[Alpha Export] Skipped unreadable asset "${asset.relativePath}":`, err);
+    // 1. Direct write into user-selected local workspace root folder (one-time engine install!)
+    if (params.mode === 'workspace' && params.targetDirHandle) {
+      const dirHandle = params.targetDirHandle;
+
+      // Write shared `alpha-engine/` ONLY when missing or updated
+      if (engineFilesIncluded && Object.keys(engineFiles).length > 0) {
+        for (const [relPath, content] of Object.entries(engineFiles)) {
+          await writeTextFileToDir(dirHandle, assertSafeRelativeExportPath(relPath), content);
         }
+      }
+
+      // Write project files into `<root>/<projectName>/...`
+      for (const [relPath, content] of Object.entries(data.files)) {
+        await writeTextFileToDir(
+          dirHandle,
+          `${rootFolder}/${assertSafeRelativeExportPath(relPath)}`,
+          content
+        );
+      }
+
+      // Write binary media assets into `<root>/<projectName>/<assetPath>` — never silently skip errors
+      if (includeAssets && assetList.length > 0) {
+        for (const asset of assetList) {
+          const safeAssetRel = assertSafeRelativeExportPath(asset.relativePath);
+          const blob = await readRequiredAssetBlob(asset);
+          await writeBlobFileToDir(dirHandle, `${rootFolder}/${safeAssetRel}`, blob);
+        }
+      }
+
+      // Update `<root>/alpha-workspace.json` registry & regenerate `<root>/index.html` launcher
+      let existingProjects: WorkspaceProjectEntry[] = [];
+      const existingManifestText = await readTextFileFromDir(dirHandle, 'alpha-workspace.json');
+      if (existingManifestText) {
+        try {
+          const parsed = JSON.parse(existingManifestText) as { projects?: WorkspaceProjectEntry[] };
+          if (Array.isArray(parsed.projects)) {
+            existingProjects = parsed.projects;
+          }
+        } catch {
+          existingProjects = [];
+        }
+      }
+
+      const nextProjects = existingProjects.filter((p) => p.slug !== rootFolder);
+      nextProjects.push({
+        slug: rootFolder,
+        name: params.projectName || rootFolder,
+        entryPath: data.entryPath || params.entryPath || 'scene.ts',
+        scenes: data.scenes?.map((s) => s.path),
+        exportedAt: new Date().toISOString(),
+        assetCount: stats.assetCount,
+      });
+
+      await writeTextFileToDir(
+        dirHandle,
+        'alpha-workspace.json',
+        JSON.stringify(
+          {
+            workspaceVersion: 2,
+            engineVersion,
+            engineFingerprint,
+            updatedAt: new Date().toISOString(),
+            projects: nextProjects,
+          },
+          null,
+          2
+        )
+      );
+      await writeTextFileToDir(
+        dirHandle,
+        'index.html',
+        generateWorkspaceLauncherHtml(nextProjects, engineVersion, engineFingerprint)
+      );
+      if (data.workspaceFiles) {
+        for (const [relPath, content] of Object.entries(data.workspaceFiles)) {
+          await writeTextFileToDir(dirHandle, assertSafeRelativeExportPath(relPath), content);
+        }
+      } else if (data.workspaceReadme) {
+        await writeTextFileToDir(dirHandle, 'README.md', data.workspaceReadme);
+      }
+
+      return {
+        ok: true,
+        mode: 'workspace',
+        writtenToDirectory: dirHandle.name,
+        archiveName: `${dirHandle.name}/${rootFolder}`,
+        warning: data.warning ?? '',
+        engineVersion,
+        engineFingerprint,
+        engineUpToDate,
+        engineFilesIncluded,
+        scenes: data.scenes,
+        pipelineReport: data.pipelineReport,
+        verifiedExports,
+        stats,
+      };
+    }
+
+    // 2. ZIP Download (full standalone, library only, or shared workspace ZIP)
+    const zip = new ZipArchiveBuilder();
+
+    if (params.mode === 'workspace') {
+      if (engineFilesIncluded && Object.keys(engineFiles).length > 0) {
+        for (const [relPath, textContent] of Object.entries(engineFiles)) {
+          zip.addTextFile(assertSafeRelativeExportPath(relPath), textContent);
+        }
+        if (data.workspaceFiles) {
+          for (const [relPath, textContent] of Object.entries(data.workspaceFiles)) {
+            zip.addTextFile(assertSafeRelativeExportPath(relPath), textContent);
+          }
+        } else if (data.workspaceReadme) {
+          zip.addTextFile('README.md', data.workspaceReadme);
+        }
+        const entryList: WorkspaceProjectEntry[] = [
+          {
+            slug: rootFolder,
+            name: params.projectName || rootFolder,
+            entryPath: data.entryPath || params.entryPath || 'scene.ts',
+            scenes: data.scenes?.map((s) => s.path),
+            exportedAt: new Date().toISOString(),
+            assetCount: stats.assetCount,
+          },
+        ];
+        zip.addTextFile(
+          'index.html',
+          generateWorkspaceLauncherHtml(entryList, engineVersion, engineFingerprint)
+        );
+      }
+
+      for (const [relPath, textContent] of Object.entries(data.files)) {
+        zip.addTextFile(`${rootFolder}/${assertSafeRelativeExportPath(relPath)}`, textContent);
+      }
+
+      if (includeAssets && assetList.length > 0) {
+        for (const asset of assetList) {
+          const safeAssetRel = assertSafeRelativeExportPath(asset.relativePath);
+          const blob = await readRequiredAssetBlob(asset);
+          await zip.addFile(`${rootFolder}/${safeAssetRel}`, blob, new Date(asset.lastModified));
+        }
+      }
+
+      const archiveName = engineFilesIncluded
+        ? `alpha-workspace-${rootFolder}.zip`
+        : `${rootFolder}-project-only.zip`;
+      FileExporter.downloadBlob(zip.generateZipBlob(), archiveName);
+
+      return {
+        ok: true,
+        mode: 'workspace',
+        archiveName,
+        warning: data.warning ?? '',
+        engineVersion,
+        engineFingerprint,
+        engineUpToDate,
+        engineFilesIncluded,
+        scenes: data.scenes,
+        pipelineReport: data.pipelineReport,
+        verifiedExports,
+        stats,
+      };
+    }
+
+    // `project` (full standalone self-contained) or `library` (alpha-engine only)
+    for (const [relPath, textContent] of Object.entries(data.files)) {
+      zip.addTextFile(`${rootFolder}/${assertSafeRelativeExportPath(relPath)}`, textContent);
+    }
+
+    if (params.mode === 'project' && includeAssets && assetList.length > 0) {
+      for (const asset of assetList) {
+        const safeAssetRel = assertSafeRelativeExportPath(asset.relativePath);
+        const blob = await readRequiredAssetBlob(asset);
+        await zip.addFile(`${rootFolder}/${safeAssetRel}`, blob, new Date(asset.lastModified));
       }
     }
 
     const archiveName =
       params.mode === 'library' ? 'alpha-engine-library.zip' : `${rootFolder}-standalone.zip`;
-    const zipBlob = zip.generateZipBlob();
-    FileExporter.downloadBlob(zipBlob, archiveName);
+    FileExporter.downloadBlob(zip.generateZipBlob(), archiveName);
 
     return {
       ok: true,
+      mode: params.mode,
       archiveName,
       warning: data.warning ?? '',
-      stats: data.stats ?? {
-        totalTextFiles: Object.keys(data.files).length,
-        engineModules: 0,
-        inkModules: 0,
-        userCodeFiles: 0,
-        assetCount: assetList.length,
-      },
+      engineVersion,
+      engineFingerprint,
+      engineUpToDate,
+      engineFilesIncluded,
+      scenes: data.scenes,
+      pipelineReport: data.pipelineReport,
+      verifiedExports,
+      stats,
     };
   }
 }

@@ -1,5 +1,23 @@
-export { Vec2, Mat2, clamp, createBoxVertices, createRegularPolygonVertices, computeSignedArea, ensureCCW } from './math';
-export type { IVec2, AABB } from './math';
+export const ALPHA_ENGINE_VERSION = '1.1.0';
+
+export {
+  Vec2,
+  Vector2,
+  Mat2,
+  clamp,
+  isFiniteNumber,
+  safeNumber,
+  safeDiv,
+  aabbOverlaps,
+  aabbContainsPoint,
+  createBoxVertices,
+  createRegularPolygonVertices,
+  computeSignedArea,
+  ensureCCW,
+  centerPolygonAtOrigin,
+  computePolygonInertia,
+} from './math';
+export type { IVec2, IVector2, AABB } from './math';
 
 export { RigidBody } from './rigidBody';
 export { SoftBody } from './softBody';
@@ -93,11 +111,37 @@ export type {
   InkPuppetInfo,
 } from './inkRig';
 
+export * as InkAndBones from '../../ink-and-bones-main/src/index';
 export {
+  ENGINE_VERSION,
+  AUTHORING_GUIDE,
+  API_REFERENCE,
+  add,
+  apply,
+  basisXform,
+  clamp as inkClamp,
+  degToRad,
+  dist,
+  fposmod,
+  fromRot,
+  identity,
+  inverse,
+  lerp,
+  mul,
+  normalize,
+  radToDeg,
+  smoothstep,
+  sub,
+  unit,
   Skeleton,
   Motion,
   Paint,
   Img,
+  MAX_IMG_PIXELS,
+  TRANSPARENT,
+  limitImgAllocations,
+  sameColor,
+  worldDirToLocal,
   ClipPlayer,
   hex,
   shade,
@@ -105,25 +149,55 @@ export {
   SS,
   SS_PER_PIXEL,
   bake,
+  despeckle,
   bakeClip,
   bakeAllClips,
   bakeRest,
   renderPose,
   renderRest,
+  assertClipTiming,
+  settleChains,
+  simulateChains,
+  assertGradeAndShadow,
+  colorKey,
+  vocabulary,
+  changed,
+  cxWobble,
+  edgeFill,
+  islands,
+  offVocabPx,
+  pocketPx,
+  specklePx,
+  stats,
+  DEFAULT_MIN_FILL,
   auditCharacter,
   auditClip,
   formatReport,
+  frameStrip,
+  frameStripScaled,
+  poseGrid,
+  scaleNearest,
+  sideBySide,
+  zoom,
 } from '../../ink-and-bones-main/src/index';
 export type {
   CharacterSpec,
   BakedClip,
   Pose,
   Part,
+  ChainPart,
+  RigidPart,
+  ChainDef,
   GradeConfig,
   Shadow,
   Color,
   Vec,
+  Affine,
+  Rect,
   Ease,
+  FrameStats,
+  AuditCheck,
+  AuditCheckId,
   AuditReport,
 } from '../../ink-and-bones-main/src/index';
 
@@ -187,9 +261,15 @@ export {
 export type { AlphaTool, SpawnableObjectTool } from './builders';
 
 export { mountAlpha } from './runtime';
-export type { AlphaRuntimeOptions, AlphaRuntimeHandle } from './runtime';
+export type { AlphaRuntimeOptions, AlphaRuntimeHandle, AlphaSceneMountOptions } from './runtime';
 
 export {
+  setAssetBaseUrl,
+  setActiveScriptDirectory,
+  getAssetBaseUrl,
+  getActiveScriptDirectory,
+  registerAssets,
+  clearRegisteredAssets,
   resolveAsset,
   listAssets,
   getImageSync,
@@ -200,7 +280,7 @@ export {
   stopAllAudio,
   audio,
 } from './media';
-export type { AudioHandle } from './media';
+export type { AudioHandle, AssetCategory, AssetFile, ResolvedMediaAsset } from './media';
 
 export type {
   BodyShapeType,

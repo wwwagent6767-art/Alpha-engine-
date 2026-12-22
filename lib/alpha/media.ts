@@ -2,6 +2,8 @@ import { projectAssetHub, type ResolvedMediaAsset } from '../file-explorer/asset
 import type { AssetCategory, AssetFile } from '../file-explorer/types/AssetTypes';
 import type { AudioPlayOptions } from './types';
 
+export type { AssetCategory, AssetFile, ResolvedMediaAsset };
+
 export interface AudioHandle {
   id: string;
   ref: string;
@@ -9,6 +11,80 @@ export interface AudioHandle {
   setVolume: (volume: number) => void;
   setRate: (rate: number) => void;
   isPlaying: () => boolean;
+}
+
+let assetBaseUrl = '';
+let activeScriptDir = '';
+const registeredStandaloneAssets = new Map<string, AssetFile & { url?: string }>();
+
+/**
+ * Configures the URL prefix used when resolving relative project asset paths.
+ * Active in standalone exports and harmlessly stored inside the Playground.
+ */
+export function setAssetBaseUrl(baseUrl: string): void {
+  assetBaseUrl = baseUrl;
+}
+
+/**
+ * Sets the active script directory used to resolve relative `./` and `../` asset references.
+ */
+export function setActiveScriptDirectory(dir: string): void {
+  activeScriptDir = dir.replace(/\\/g, '/').trim().replace(/^\/+/, '');
+}
+
+/**
+ * Registers project asset paths for standalone exports.
+ * Inside the Alpha Playground, assets are automatically synced via the Asset Explorer,
+ * so this helper records metadata safely without overwriting Explorer files.
+ */
+export function registerAssets(
+  entries: Array<string | (Partial<AssetFile> & { relativePath: string; url?: string })>,
+  baseUrl?: string
+): void {
+  if (baseUrl !== undefined) {
+    assetBaseUrl = baseUrl;
+  }
+  for (const item of entries) {
+    const rawPath = typeof item === 'string' ? item : item.relativePath;
+    const norm = rawPath.replace(/\\/g, '/').trim().replace(/^\/+/, '');
+    if (!norm) continue;
+    const parts = norm.split('/');
+    const name = typeof item === 'string' ? parts[parts.length - 1] : (item.name ?? parts[parts.length - 1]);
+    const dotIdx = name.lastIndexOf('.');
+    const ext = typeof item === 'string'
+      ? (dotIdx === -1 ? '' : name.slice(dotIdx + 1).toLowerCase())
+      : (item.extension ?? (dotIdx === -1 ? '' : name.slice(dotIdx + 1).toLowerCase()));
+    registeredStandaloneAssets.set(norm, {
+      id: typeof item === 'string' ? norm : (item.id ?? norm),
+      name,
+      extension: ext,
+      relativePath: norm,
+      parentPath: parts.slice(0, -1).join('/'),
+      mimeType: typeof item === 'string' ? 'application/octet-stream' : (item.mimeType ?? 'application/octet-stream'),
+      size: typeof item === 'string' ? 0 : (item.size ?? 0),
+      category: typeof item === 'string' ? 'other' : (item.category ?? 'other'),
+      lastModified: typeof item === 'string' ? Date.now() : (item.lastModified ?? Date.now()),
+      url: typeof item === 'string'
+        ? (assetBaseUrl ? `${assetBaseUrl.replace(/\/+$/, '')}/${norm}` : `./${norm}`)
+        : item.url,
+    });
+  }
+}
+
+/**
+ * Clears manually registered standalone assets (does not remove Asset Explorer files).
+ */
+export function clearRegisteredAssets(): void {
+  registeredStandaloneAssets.clear();
+  activeScriptDir = '';
+}
+
+export function getAssetBaseUrl(): string {
+  return assetBaseUrl;
+}
+
+export function getActiveScriptDirectory(): string {
+  return activeScriptDir;
 }
 
 const activeAudioById = new Map<string, HTMLAudioElement>();

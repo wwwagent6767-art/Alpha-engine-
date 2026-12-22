@@ -621,4 +621,55 @@ export class RigidBody {
       0.5 * this.inertia * this.angularVelocity * this.angularVelocity
     );
   }
+
+  getLinearVelocity(): Vec2 {
+    return this.velocity;
+  }
+
+  setLinearVelocity(v: IVec2): this {
+    if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) {
+      this.velocity.set(v.x, v.y);
+      this.wakeUp();
+    }
+    return this;
+  }
+
+  getAngularVelocity(): number {
+    return this.angularVelocity;
+  }
+
+  setAngularVelocity(w: number): this {
+    if (Number.isFinite(w)) {
+      this.angularVelocity = w;
+      this.wakeUp();
+    }
+    return this;
+  }
+
+  getPosition(): Vec2 {
+    return this.position;
+  }
+
+  setPosition(p: IVec2): this {
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+      this.position.set(p.x, p.y);
+      this.prevPosition.set(p.x, p.y);
+      this.wakeUp();
+    }
+    return this;
+  }
+
+  getAngle(): number {
+    return this.angle;
+  }
+
+  setAngle(angle: number): this {
+    if (Number.isFinite(angle)) {
+      this.angle = angle;
+      this.prevAngle = angle;
+      this.rotationMatrix.setAngle(angle);
+      this.wakeUp();
+    }
+    return this;
+  }
 }

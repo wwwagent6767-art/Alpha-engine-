@@ -1,6 +1,7 @@
 import { type AlphaTool, spawnToolObject } from './builders';
 import { type AlphaGame, type GameInputState, createInputState } from './game';
 import { Vec2 } from './math';
+import { stopAllAudio } from './media';
 import { CanvasRenderer2D, DEFAULT_DEBUG_OPTIONS, type PointerDragVisual } from './renderer';
 import type { RigidBody } from './rigidBody';
 import type { SoftNode } from './softBody';
@@ -12,9 +13,9 @@ export interface AlphaRuntimeOptions {
   world: World;
   /** Optional playable game controller attached to the world. */
   game?: AlphaGame | null;
-  /** Logical simulation width in pixels (default 900). */
+  /** Logical simulation width in pixels (defaults to primary window width or 900). */
   width?: number;
-  /** Logical simulation height in pixels (default 540). */
+  /** Logical simulation height in pixels (defaults to primary window height or 540). */
   height?: number;
   /** Start running immediately on mount (default true). */
   autoPlay?: boolean;
@@ -26,10 +27,18 @@ export interface AlphaRuntimeOptions {
   onReset?: () => { world: World; game?: AlphaGame | null } | World | void;
   /** Optional metrics callback invoked ~10 times per second while playing. */
   onMetrics?: (metrics: SimulationMetrics) => void;
+  /** Optional runtime error callback invoked if frame simulation or rendering throws. */
+  onError?: (error: Error) => void;
   /** Allow interactive spring-tether dragging when tool === 'drag' (default true). */
   enableDrag?: boolean;
   /** Attach keyboard & blur listeners on `window` (default true). */
   bindKeyboard?: boolean;
+}
+
+export interface AlphaSceneMountOptions {
+  width?: number;
+  height?: number;
+  autoPlay?: boolean;
 }
 
 export interface AlphaRuntimeHandle {
@@ -37,7 +46,10 @@ export interface AlphaRuntimeHandle {
   getWorld: () => World;
   getGame: () => AlphaGame | null;
   getMetrics: () => SimulationMetrics;
+  getViewportSize: () => { width: number; height: number };
+  setViewportSize: (width: number, height: number) => void;
   isPlaying: () => boolean;
+  isDestroyed: () => boolean;
   play: () => void;
   pause: () => void;
   togglePlay: () => boolean;
@@ -50,8 +62,17 @@ export interface AlphaRuntimeHandle {
   spawnAt: (tool: Exclude<AlphaTool, 'drag'>, point: { x: number; y: number }) => unknown;
   setDebugOptions: (partial: Partial<DebugRenderOptions>) => DebugRenderOptions;
   getDebugOptions: () => DebugRenderOptions;
-  setScene: (world: World, game?: AlphaGame | null) => void;
+  setScene: (world: World, game?: AlphaGame | null, sceneOptions?: AlphaSceneMountOptions) => void;
   destroy: () => void;
+}
+
+const activeRuntimesByCanvas = new WeakMap<HTMLCanvasElement, AlphaRuntimeHandle>();
+
+function sanitizeDimension(value: number | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 64) {
+    return Math.round(value);
+  }
+  return fallback;
 }
 
 /**
@@ -62,8 +83,34 @@ export function mountAlpha(
   canvas: HTMLCanvasElement,
   options: AlphaRuntimeOptions
 ): AlphaRuntimeHandle {
-  const logicalWidth = options.width ?? 900;
-  const logicalHeight = options.height ?? 540;
+  if (!canvas || typeof canvas.getContext !== 'function') {
+    throw new Error('Alpha runtime initialization failed: invalid canvas element.');
+  }
+
+  const existing = activeRuntimesByCanvas.get(canvas);
+  if (existing) {
+    existing.destroy();
+  }
+
+  const initialCtx = canvas.getContext('2d');
+  if (!initialCtx) {
+    throw new Error('Alpha runtime initialization failed: could not acquire 2D canvas context.');
+  }
+
+  if (!options || !options.world) {
+    throw new Error('Alpha runtime initialization failed: a valid World instance is required.');
+  }
+
+  const hasExplicitWidth = typeof options.width === 'number';
+  const hasExplicitHeight = typeof options.height === 'number';
+  let logicalWidth = sanitizeDimension(
+    options.width ?? options.world.windows[0]?.width,
+    900
+  );
+  let logicalHeight = sanitizeDimension(
+    options.height ?? options.world.windows[0]?.height,
+    540
+  );
   const enableDrag = options.enableDrag ?? true;
   const bindKeyboard = options.bindKeyboard ?? true;
 
@@ -97,6 +144,13 @@ export function mountAlpha(
     input.pointerJustReleased = false;
   };
 
+  const clearAllInput = () => {
+    clearInputTransient();
+    input.keysDown.clear();
+    input.pointerDown = false;
+    input.touches = [];
+  };
+
   const toWorldPoint = (clientX: number, clientY: number): Vec2 => {
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return Vec2.zero();
@@ -106,6 +160,7 @@ export function mountAlpha(
   };
 
   const emitMetrics = () => {
+    if (destroyed) return;
     if (options.onMetrics) {
       options.onMetrics(currentWorld.getMetrics());
     }
@@ -324,7 +379,7 @@ export function mountAlpha(
 
   const onVisibilityChange = () => {
     if (typeof document !== 'undefined' && !document.hidden) {
-      lastTime = performance.now();
+      lastTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
       currentWorld.resetAccumulator();
     }
   };
@@ -376,12 +431,13 @@ export function mountAlpha(
   };
 
   const renderFrame = () => {
+    if (destroyed) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-    const targetW = Math.round(logicalWidth * dpr);
-    const targetH = Math.round(logicalHeight * dpr);
+    const targetW = Math.max(1, Math.round(logicalWidth * dpr));
+    const targetH = Math.max(1, Math.round(logicalHeight * dpr));
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
@@ -418,33 +474,48 @@ export function mountAlpha(
     ctx.restore();
   };
 
+  const nowMs = (): number =>
+    typeof performance !== 'undefined' ? performance.now() : Date.now();
+
   const frame = (now: number) => {
     if (destroyed) return;
-    const elapsed = Math.max(0, (now - lastTime) / 1000);
-    lastTime = now;
+    try {
+      const elapsed = Math.max(0, (now - lastTime) / 1000);
+      lastTime = now;
 
-    if (playing) {
-      currentWorld.update(elapsed, (stepDt) => {
-        applyDragForce();
-        if (currentGame) {
-          currentGame.update(stepDt, input);
-        }
-      });
-    }
-
-    renderFrame();
-
-    if (playing) {
-      uiTimer += Math.min(0.1, elapsed);
-      if (uiTimer >= 0.1) {
-        uiTimer = 0;
-        emitMetrics();
+      if (playing) {
+        currentWorld.update(elapsed, (stepDt) => {
+          applyDragForce();
+          if (currentGame) {
+            currentGame.update(stepDt, input);
+          }
+        });
       }
-    } else {
-      uiTimer = 0;
-    }
 
-    rafId = requestAnimationFrame(frame);
+      renderFrame();
+
+      if (playing) {
+        uiTimer += Math.min(0.1, elapsed);
+        if (uiTimer >= 0.1) {
+          uiTimer = 0;
+          emitMetrics();
+        }
+      } else {
+        uiTimer = 0;
+      }
+
+      if (!destroyed) {
+        rafId = requestAnimationFrame(frame);
+      }
+    } catch (err) {
+      playing = false;
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (options.onError) {
+        options.onError(error);
+      } else {
+        console.error('[Alpha Runtime] Simulation frame error:', error);
+      }
+    }
   };
 
   // Attach DOM listeners
@@ -469,41 +540,68 @@ export function mountAlpha(
     document.addEventListener('visibilitychange', onVisibilityChange);
   }
 
+  let resizeObserver: ResizeObserver | null = null;
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(() => {
+      if (!destroyed && !playing) {
+        renderFrame();
+      }
+    });
+    resizeObserver.observe(canvas);
+  }
+
   emitMetrics();
   rafId = requestAnimationFrame(frame);
 
-  return {
+  const handle: AlphaRuntimeHandle = {
     canvas,
     getWorld: () => currentWorld,
     getGame: () => currentGame,
     getMetrics: () => currentWorld.getMetrics(),
-    isPlaying: () => playing,
+    getViewportSize: () => ({ width: logicalWidth, height: logicalHeight }),
+    setViewportSize: (width: number, height: number) => {
+      if (destroyed) return;
+      logicalWidth = sanitizeDimension(width, logicalWidth);
+      logicalHeight = sanitizeDimension(height, logicalHeight);
+      renderFrame();
+    },
+    isPlaying: () => !destroyed && playing,
+    isDestroyed: () => destroyed,
     play: () => {
+      if (destroyed) return;
       playing = true;
-      lastTime = performance.now();
+      lastTime = nowMs();
       currentWorld.resetAccumulator();
     },
     pause: () => {
+      if (destroyed) return;
       playing = false;
     },
     togglePlay: () => {
+      if (destroyed) return false;
       playing = !playing;
       if (playing) {
-        lastTime = performance.now();
+        lastTime = nowMs();
         currentWorld.resetAccumulator();
       }
       return playing;
     },
     step: (dt: number = 1 / 60) => {
+      if (destroyed) return;
       if (currentGame) currentGame.update(dt, input);
       currentWorld.step(dt);
       renderFrame();
       emitMetrics();
     },
     reset: () => {
-      clearInputTransient();
+      if (destroyed) return;
+      clearAllInput();
+      stopAllAudio();
       if (currentGame) {
         currentGame.reset();
+        currentWorld.resetAccumulator();
+        lastTime = nowMs();
+        renderFrame();
         emitMetrics();
         return;
       }
@@ -516,39 +614,88 @@ export function mountAlpha(
           currentWorld = res.world;
           currentGame = res.game ?? null;
         }
+        if (!hasExplicitWidth) {
+          logicalWidth = sanitizeDimension(currentWorld.windows[0]?.width, logicalWidth);
+        }
+        if (!hasExplicitHeight) {
+          logicalHeight = sanitizeDimension(currentWorld.windows[0]?.height, logicalHeight);
+        }
+        currentWorld.resetAccumulator();
+        lastTime = nowMs();
+        renderFrame();
         emitMetrics();
       }
     },
     setTimeScale: (scale: number) => {
+      if (destroyed) return;
       currentWorld.setTimeScale(scale);
     },
     getTimeScale: () => currentWorld.timeScale,
     setTool: (tool: AlphaTool) => {
+      if (destroyed) return;
       activeTool = tool;
-      canvas.style.cursor = tool === 'drag' ? 'grab' : 'crosshair';
+      if (canvas.style) {
+        canvas.style.cursor = tool === 'drag' ? 'grab' : 'crosshair';
+      }
     },
     getTool: () => activeTool,
     spawnAt: (tool, point) => {
+      if (destroyed) return null;
       const result = spawnToolObject(currentWorld, tool, point);
       emitMetrics();
       return result;
     },
     setDebugOptions: (partial) => {
+      if (destroyed) return { ...debugOptions };
       debugOptions = { ...debugOptions, ...partial };
+      if (!playing) renderFrame();
       return { ...debugOptions };
     },
     getDebugOptions: () => ({ ...debugOptions }),
-    setScene: (nextWorld, nextGame = null) => {
-      clearInputTransient();
+    setScene: (nextWorld, nextGame = null, sceneOptions) => {
+      if (destroyed) return;
+      if (!nextWorld) {
+        throw new Error('setScene() requires a valid World instance.');
+      }
+      clearAllInput();
+      stopAllAudio();
       currentWorld = nextWorld;
       currentGame = nextGame;
-      lastTime = performance.now();
+      if (sceneOptions?.width !== undefined || !hasExplicitWidth) {
+        logicalWidth = sanitizeDimension(
+          sceneOptions?.width ?? nextWorld.windows[0]?.width,
+          logicalWidth
+        );
+      }
+      if (sceneOptions?.height !== undefined || !hasExplicitHeight) {
+        logicalHeight = sanitizeDimension(
+          sceneOptions?.height ?? nextWorld.windows[0]?.height,
+          logicalHeight
+        );
+      }
+      if (sceneOptions?.autoPlay !== undefined) {
+        playing = sceneOptions.autoPlay;
+      }
+      currentWorld.resetAccumulator();
+      lastTime = nowMs();
+      uiTimer = 0;
+      renderFrame();
       emitMetrics();
     },
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
+      playing = false;
+      if (activeRuntimesByCanvas.get(canvas) === handle) {
+        activeRuntimesByCanvas.delete(canvas);
+      }
       cancelAnimationFrame(rafId);
+      stopAllAudio();
+      clearAllInput();
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
@@ -567,4 +714,7 @@ export function mountAlpha(
       }
     },
   };
+
+  activeRuntimesByCanvas.set(canvas, handle);
+  return handle;
 }

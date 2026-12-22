@@ -23,6 +23,13 @@ const EXTENSION_MIME_MAP: Record<string, string> = {
   webm: 'audio/webm',
   opus: 'audio/opus',
 
+  // Fonts
+  woff: 'font/woff',
+  woff2: 'font/woff2',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  eot: 'application/vnd.ms-fontobject',
+
   // Source code / documents
   ts: 'text/typescript',
   tsx: 'text/typescript-jsx',

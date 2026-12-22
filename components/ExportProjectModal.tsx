@@ -1,20 +1,37 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
-  Package,
   FolderArchive,
-  X,
+  FolderCheck,
+  FolderOpen,
+  Info,
   Loader2,
+  Package,
+  RefreshCw,
+  ShieldCheck,
+  X,
 } from 'lucide-react';
 import { projectAssetHub } from '@/lib/file-explorer/assets/ProjectAssetHub';
 import {
   FileExporter,
   type StandaloneExportResult,
 } from '@/lib/file-explorer/filesystem/FileExporter';
+import {
+  clearLastExportedEngineInfo,
+  clearWorkspaceRootHandle,
+  ensureReadWritePermission,
+  getLastExportedEngineInfo,
+  isDirectoryPickerSupported,
+  isLikelyCrossOriginFrame,
+  loadWorkspaceRootHandle,
+  pickWorkspaceRootHandle,
+  readInstalledEngineMeta,
+  type StoredEngineMeta,
+} from '@/lib/export/workspaceDirStore';
 
 interface ExportProjectModalProps {
   open: boolean;
@@ -22,6 +39,22 @@ interface ExportProjectModalProps {
   activePresetId: string;
   activeFilePath: string | null;
   code: string;
+}
+
+interface ServerEngineInfo {
+  version: string;
+  fingerprint: string;
+  engineModules: number;
+  inkModules: number;
+  box2dExports: number;
+  exportedSymbolsCount: number;
+  hasPresets: boolean;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
 }
 
 export default function ExportProjectModal({
@@ -35,14 +68,142 @@ export default function ExportProjectModal({
     ? activeFilePath.split('/').pop()?.replace(/\.(tsx?|jsx?|mjs|cjs)$/i, '') || 'alpha-project'
     : activePresetId || 'alpha-project';
 
-  const [mode, setMode] = useState<'project' | 'library'>('project');
+  const [mode, setMode] = useState<'workspace' | 'project' | 'library'>('workspace');
   const [projectName, setProjectName] = useState<string>(defaultName);
   const [includeAssets, setIncludeAssets] = useState<boolean>(true);
+  const [forceIncludeEngine, setForceIncludeEngine] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [pickerNotice, setPickerNotice] = useState<string | null>(null);
   const [result, setResult] = useState<StandaloneExportResult | null>(null);
 
+  const [serverEngine, setServerEngine] = useState<ServerEngineInfo | null>(null);
+  const [rootHandle, setRootHandle] = useState<FileSystemDirectoryHandle | null>(null);
+  const [diskEngineMeta, setDiskEngineMeta] = useState<StoredEngineMeta | null>(null);
+  const [lastZipEngine, setLastZipEngine] = useState<{ fingerprint: string; version: string } | null>(() =>
+    getLastExportedEngineInfo()
+  );
+  const [pickerSupported] = useState<boolean>(() => isDirectoryPickerSupported());
+  const [inFrame] = useState<boolean>(() => isLikelyCrossOriginFrame());
+  const [discoveredScenes, setDiscoveredScenes] = useState<string[]>([]);
+  const [selectedScenes, setSelectedScenes] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    let cancelled = false;
+
+    fetch('/api/export')
+      .then((r) => r.json())
+      .then((data) => {
+        if (!cancelled && data?.ok) {
+          setServerEngine({
+            version: data.version,
+            fingerprint: data.fingerprint,
+            engineModules: data.engineModules,
+            inkModules: data.inkModules,
+            box2dExports: data.box2dExports,
+            exportedSymbolsCount: data.exportedSymbolsCount,
+            hasPresets: Boolean(data.hasPresets),
+          });
+        }
+      })
+      .catch(() => {
+        // Non-fatal: POST /api/export will still run and verify everything
+      });
+
+    if (isDirectoryPickerSupported()) {
+      loadWorkspaceRootHandle()
+        .then(async (saved) => {
+          if (cancelled || !saved) return;
+          setRootHandle(saved);
+          const hasPerm = await ensureReadWritePermission(saved, false);
+          if (hasPerm) {
+            const meta = await readInstalledEngineMeta(saved);
+            if (!cancelled) setDiskEngineMeta(meta);
+          }
+        })
+        .catch(() => {
+          // Ignore IDB restore failures
+        });
+    }
+
+    projectAssetHub
+      .sync()
+      .then(() => projectAssetHub.readAllProjectFiles())
+      .then(({ codeFiles }) => {
+        if (cancelled) return;
+        const entry = activeFilePath || `virtual-root/${activePresetId || 'scene'}.ts`;
+        const candidates = new Set<string>([entry]);
+        for (const [filePath, src] of Object.entries(codeFiles)) {
+          if (!/\.(tsx?|jsx?|mjs|cjs)$/i.test(filePath)) continue;
+          if (/^src\/physics\./i.test(filePath)) continue;
+          if (/export\s+(default|async\s+function\s+build|function\s+build|const\s+build|let\s+build|const\s+world)\b/.test(src)) {
+            candidates.add(filePath);
+          }
+        }
+        const sorted = Array.from(candidates).sort((a, b) => (a === entry ? -1 : b === entry ? 1 : a.localeCompare(b)));
+        setDiscoveredScenes(sorted);
+        setSelectedScenes(sorted);
+      })
+      .catch(() => {
+        const entry = activeFilePath || `virtual-root/${activePresetId || 'scene'}.ts`;
+        setDiscoveredScenes([entry]);
+        setSelectedScenes([entry]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeFilePath, activePresetId]);
+
   if (!open) return null;
+
+  const isDiskEngineCurrent =
+    Boolean(serverEngine && diskEngineMeta) &&
+    diskEngineMeta!.fingerprint === serverEngine!.fingerprint;
+
+  const isZipEngineCurrent =
+    Boolean(serverEngine && lastZipEngine) &&
+    lastZipEngine!.fingerprint === serverEngine!.fingerprint;
+
+  const willSkipEngine =
+    mode === 'workspace' &&
+    !forceIncludeEngine &&
+    (rootHandle ? isDiskEngineCurrent : isZipEngineCurrent);
+
+  const handleSelectRootFolder = async () => {
+    setPickerNotice(null);
+    setErrorMsg(null);
+    try {
+      const handle = await pickWorkspaceRootHandle();
+      setRootHandle(handle);
+      const meta = await readInstalledEngineMeta(handle);
+      setDiskEngineMeta(meta);
+      setForceIncludeEngine(false);
+    } catch (err) {
+      const e = err as { name?: string; message?: string };
+      if (e?.name === 'AbortError') return;
+      setPickerNotice(
+        e?.name === 'SecurityError'
+          ? 'Direct folder picking is blocked inside embedded preview frames. Open the app in its own browser tab for direct folder sync, or use the smart workspace ZIP fallback below.'
+          : e?.message || 'Could not open folder picker. Using ZIP fallback instead.'
+      );
+    }
+  };
+
+  const handleDisconnectFolder = async () => {
+    await clearWorkspaceRootHandle();
+    setRootHandle(null);
+    setDiskEngineMeta(null);
+    setPickerNotice(null);
+  };
+
+  const handleResetZipCache = () => {
+    clearLastExportedEngineInfo();
+    setLastZipEngine(null);
+    setForceIncludeEngine(true);
+  };
 
   const handleExport = async () => {
     setIsExporting(true);
@@ -59,11 +220,34 @@ export default function ExportProjectModal({
 
       const entryPath = activeFilePath || `virtual-root/${activePresetId || 'scene'}.ts`;
 
+      let activeDirHandle: FileSystemDirectoryHandle | null = null;
+      let knownFingerprint = '';
+
+      if (mode === 'workspace') {
+        if (rootHandle) {
+          const granted = await ensureReadWritePermission(rootHandle, true);
+          if (!granted) {
+            throw new Error(
+              'Write permission to the selected workspace root folder was denied. Re-select the folder or disconnect it to download a ZIP instead.'
+            );
+          }
+          activeDirHandle = rootHandle;
+          const meta = await readInstalledEngineMeta(rootHandle);
+          setDiskEngineMeta(meta);
+          if (meta?.fingerprint && !forceIncludeEngine) {
+            knownFingerprint = meta.fingerprint;
+          }
+        } else if (!forceIncludeEngine && lastZipEngine?.fingerprint) {
+          knownFingerprint = lastZipEngine.fingerprint;
+        }
+      }
+
       const exportRes = await FileExporter.exportStandaloneProject({
         mode,
         projectName: projectName.trim() || defaultName,
         entryPath,
         entryCode: code,
+        selectedScenes: selectedScenes.length > 0 ? selectedScenes : [entryPath],
         codeFiles,
         assets: mediaAssets,
         readAssetBlob: async (relPath) => {
@@ -72,9 +256,18 @@ export default function ExportProjectModal({
           return projectAssetHub.registry.getAdapter().readFile(relPath);
         },
         includeAssets,
+        knownEngineFingerprint: knownFingerprint,
+        forceIncludeEngine,
+        targetDirHandle: activeDirHandle,
       });
 
       setResult(exportRes);
+      setLastZipEngine(getLastExportedEngineInfo());
+      if (activeDirHandle) {
+        const refreshedMeta = await readInstalledEngineMeta(activeDirHandle);
+        setDiskEngineMeta(refreshedMeta);
+      }
+      setForceIncludeEngine(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Export failed.');
     } finally {
@@ -89,7 +282,7 @@ export default function ExportProjectModal({
       aria-modal="true"
       aria-label="Export Alpha Project"
     >
-      <div className="w-full max-w-xl rounded-xl border border-slate-700 bg-[#0F172A] text-slate-100 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+      <div className="w-full max-w-2xl rounded-xl border border-slate-700 bg-[#0F172A] text-slate-100 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
         {/* Header */}
         <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-slate-800 bg-slate-900/80">
           <div className="flex items-center gap-2.5">
@@ -97,7 +290,7 @@ export default function ExportProjectModal({
             <div>
               <h2 className="text-sm font-bold text-white">Export Outside Playground</h2>
               <p className="text-[11px] text-slate-400">
-                Bundle Alpha 2D Physics Engine as a real standalone library dependency
+                Complete Alpha Engine package with verified ESM exports &amp; one-time shared root sync
               </p>
             </div>
           </div>
@@ -113,25 +306,48 @@ export default function ExportProjectModal({
 
         {/* Body */}
         <div className="p-5 space-y-4 overflow-y-auto text-xs">
-          {/* Mandatory Clear Dependency Warning */}
-          <div className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-3.5 flex items-start gap-2.5 text-amber-100">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <div className="space-y-1 leading-relaxed">
-              <div className="font-bold text-amber-300">
-                Library Dependency Warning
-              </div>
-              <p className="text-[11.5px] text-amber-100/90">
-                When exported as a ZIP, <strong>Alpha is bundled and imported as a local library
-                dependency inside <code className="font-mono bg-slate-950/60 px-1 py-0.5 rounded">./alpha-engine</code></strong>.
-                Do <strong>not</strong> delete, rename, or move the{' '}
-                <code className="font-mono bg-slate-950/60 px-1 py-0.5 rounded">./alpha-engine</code>{' '}
-                folder after unzipping, or the exported project will stop working.
-              </p>
+          {/* Live Complete Engine Status Strip */}
+          <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex items-center gap-2 text-slate-200">
+              <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                <strong>Complete Alpha Engine</strong>
+                {serverEngine
+                  ? ` v${serverEngine.version} · ${serverEngine.engineModules} physics files · ${serverEngine.inkModules} Ink & Bones · ${serverEngine.box2dExports} Box2D exports · ${serverEngine.exportedSymbolsCount} verified root exports`
+                  : ' (loading bundle metadata…)'}
+              </span>
             </div>
+            {serverEngine && (
+              <span className="font-mono text-[10px] text-sky-300 bg-sky-500/10 border border-sky-500/30 px-2 py-0.5 rounded">
+                #{serverEngine.fingerprint.slice(0, 8)}
+              </span>
+            )}
           </div>
 
           {/* Export Mode Picker */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('workspace');
+                setResult(null);
+              }}
+              className={`text-left p-3 rounded-lg border transition-colors ${
+                mode === 'workspace'
+                  ? 'border-sky-500 bg-sky-500/10 text-white'
+                  : 'border-slate-700/80 bg-slate-900/60 text-slate-300 hover:border-slate-600'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 font-semibold">
+                <FolderCheck className="w-4 h-4 text-sky-400 shrink-0" />
+                <span>Shared Root Folder</span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-1 leading-snug">
+                Installs <code className="font-mono">alpha-engine/</code> <strong>once</strong> at
+                your root folder. Later exports write only the project folder.
+              </p>
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -144,14 +360,13 @@ export default function ExportProjectModal({
                   : 'border-slate-700/80 bg-slate-900/60 text-slate-300 hover:border-slate-600'
               }`}
             >
-              <div className="flex items-center gap-2 font-semibold">
-                <FolderArchive className="w-4 h-4 text-sky-400" />
-                <span>Full Standalone Project</span>
+              <div className="flex items-center gap-1.5 font-semibold">
+                <FolderArchive className="w-4 h-4 text-indigo-400 shrink-0" />
+                <span>Full Standalone ZIP</span>
               </div>
               <p className="text-[11px] text-slate-400 mt-1 leading-snug">
-                Exports your code, media assets, <code className="font-mono">./alpha-engine</code>,
-                precompiled browser ESM (<code className="font-mono">dist/</code>), Vite/TS configs,
-                and interactive HTML5 host with all 13 tools.
+                Self-contained ZIP with <code className="font-mono">./alpha-engine</code> bundled
+                inside. Best for sharing one project.
               </p>
             </button>
 
@@ -167,26 +382,152 @@ export default function ExportProjectModal({
                   : 'border-slate-700/80 bg-slate-900/60 text-slate-300 hover:border-slate-600'
               }`}
             >
-              <div className="flex items-center gap-2 font-semibold">
-                <Package className="w-4 h-4 text-emerald-400" />
-                <span>Alpha Engine Library Only</span>
+              <div className="flex items-center gap-1.5 font-semibold">
+                <Package className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>Alpha Engine Only</span>
               </div>
               <p className="text-[11px] text-slate-400 mt-1 leading-snug">
-                Exports the clean <code className="font-mono">alpha-engine</code> package alone
-                (source + compiled ESM + Box2D v3 + Ink &amp; Bones + object builders) for any
-                external JS/TS app.
+                All physics files, functions, types, presets, Box2D v3, and Ink &amp; Bones as a
+                reusable library package.
               </p>
             </button>
           </div>
 
+          {/* Shared Workspace Root Controls */}
+          {mode === 'workspace' && (
+            <div className="rounded-lg border border-slate-700/90 bg-slate-900/70 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-slate-100 flex items-center gap-1.5">
+                    <FolderOpen className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Local Export Root Directory</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {rootHandle
+                      ? `Connected to "${rootHandle.name}/" — subsequent exports skip alpha-engine/ when up to date.`
+                      : pickerSupported && !inFrame
+                      ? 'Pick a root folder once to write alpha-engine/ and projects directly without redownloading.'
+                      : 'Smart ZIP mode active — tracks your downloaded engine version so later exports omit alpha-engine/.'}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {pickerSupported && (
+                    <button
+                      type="button"
+                      onClick={handleSelectRootFolder}
+                      className="px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-medium text-slate-100"
+                    >
+                      {rootHandle ? 'Change Folder' : 'Choose Root Folder'}
+                    </button>
+                  )}
+                  {rootHandle && (
+                    <button
+                      type="button"
+                      onClick={handleDisconnectFolder}
+                      className="px-2.5 py-1.5 rounded-md bg-slate-950 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300"
+                    >
+                      Disconnect
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {pickerNotice && (
+                <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-200">
+                  {pickerNotice}
+                </div>
+              )}
+
+              {/* Engine Install Status Indicator */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-950/70 px-3 py-2 text-[11px]">
+                <div className="flex items-center gap-2">
+                  {willSkipEngine ? (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="text-emerald-200">
+                        Engine v{serverEngine?.version} already present —{' '}
+                        <strong>skipping alpha-engine/ download &amp; rewrite</strong>
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span className="text-amber-100">
+                        {rootHandle
+                          ? diskEngineMeta
+                            ? `Update detected (${diskEngineMeta.fingerprint.slice(0, 8)} → ${serverEngine?.fingerprint.slice(0, 8)}) — will update alpha-engine/`
+                            : 'First export to this folder — will install alpha-engine/ once'
+                          : lastZipEngine
+                          ? forceIncludeEngine
+                            ? 'Force re-bundle enabled — will include alpha-engine/ at ZIP root'
+                            : 'Engine hash changed — will include updated alpha-engine/'
+                          : 'First workspace export — includes alpha-engine/ + project + root launcher'}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                <label className="inline-flex items-center gap-1.5 text-[10.5px] text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={forceIncludeEngine}
+                    onChange={(e) => setForceIncludeEngine(e.target.checked)}
+                    className="accent-sky-500"
+                  />
+                  <span>Force re-sync engine</span>
+                </label>
+              </div>
+
+              {!rootHandle && lastZipEngine && (
+                <div className="flex items-center justify-between text-[10.5px] text-slate-400">
+                  <span>
+                    Last downloaded engine: <code className="font-mono">v{lastZipEngine.version} (#{lastZipEngine.fingerprint.slice(0, 8)})</code>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleResetZipCache}
+                    className="text-sky-400 hover:text-sky-300 underline"
+                  >
+                    Include engine again
+                  </button>
+                </div>
+              )}
+
+              {/* Honest Technical Caveat */}
+              <div className="flex items-start gap-2 rounded-md border border-sky-500/30 bg-sky-500/5 p-2.5 text-[11px] text-sky-100/90 leading-relaxed">
+                <Info className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" />
+                <div>
+                  <strong>Important check on shared root mode:</strong> workspace projects import from{' '}
+                  <code className="font-mono bg-slate-950/60 px-1 rounded">../alpha-engine</code>.
+                  Always start your local HTTP server from the <strong>parent workspace root</strong>{' '}
+                  (e.g. <code className="font-mono">npx serve .</code> in the root, then open{' '}
+                  <code className="font-mono">/index.html</code>) — serving a subfolder alone causes
+                  404s. To send one project to someone else, use <strong>Full Standalone ZIP</strong>.
+                </div>
+              </div>
+            </div>
+          )}
+
           {mode === 'project' && (
+            <div className="rounded-lg border border-amber-500/45 bg-amber-500/10 p-3 flex items-start gap-2.5 text-amber-100">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <p className="text-[11px] leading-relaxed text-amber-100/90">
+                Bundles the full <strong>Alpha 2D Physics Engine</strong> inside{' '}
+                <code className="font-mono bg-slate-950/60 px-1 py-0.5 rounded">./alpha-engine</code>.
+                Do <strong>not</strong> delete or rename that folder after unzipping.
+              </p>
+            </div>
+          )}
+
+          {mode !== 'library' && (
             <div className="space-y-3 pt-1">
               <div>
                 <label
                   htmlFor="export-project-name"
                   className="block text-[11px] font-medium text-slate-300 mb-1"
                 >
-                  Export Folder / Package Name
+                  Project Subfolder / Package Name
                 </label>
                 <input
                   id="export-project-name"
@@ -204,6 +545,42 @@ export default function ExportProjectModal({
                 </p>
               </div>
 
+              {discoveredScenes.length > 1 && (
+                <div className="rounded-md border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5">
+                  <div className="text-[11px] font-medium text-slate-300">
+                    Scenes to Package ({selectedScenes.length}/{discoveredScenes.length})
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {discoveredScenes.map((scenePath) => {
+                      const entry = activeFilePath || `virtual-root/${activePresetId || 'scene'}.ts`;
+                      const isEntry = scenePath === entry;
+                      const checked = selectedScenes.includes(scenePath);
+                      return (
+                        <label
+                          key={scenePath}
+                          className="inline-flex items-center gap-1.5 rounded border border-slate-700/80 bg-slate-900 px-2 py-1 text-[11px] font-mono text-slate-200 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={isEntry}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedScenes((prev) => Array.from(new Set([...prev, scenePath])));
+                              } else if (!isEntry) {
+                                setSelectedScenes((prev) => prev.filter((p) => p !== scenePath));
+                              }
+                            }}
+                            className="accent-sky-500"
+                          />
+                          <span>{scenePath}{isEntry ? ' (default)' : ''}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <label className="flex items-center gap-2 cursor-pointer select-none text-slate-200">
                 <input
                   type="checkbox"
@@ -211,20 +588,21 @@ export default function ExportProjectModal({
                   onChange={(e) => setIncludeAssets(e.target.checked)}
                   className="accent-sky-500"
                 />
-                <span>Include project images, audio &amp; media assets from Asset Explorer</span>
+                <span>Include project images, audio, fonts &amp; media assets from Asset Explorer</span>
               </label>
             </div>
           )}
 
-          {/* Preserved Features Info */}
+          {/* Included Features Summary */}
           <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-[11px] text-slate-300 space-y-1">
             <div className="font-semibold text-slate-100">
-              Zero features removed — all objects available via code:
+              All physics files, functions, types &amp; presets included (not tree-shaken):
             </div>
             <div className="font-mono text-[10.5px] text-slate-400 leading-relaxed">
-              createRagdoll · createVortex · createSoftBlob · createSoftGrid · createSoftRope ·
-              createSpinner · createChain · createWheeledVehicle · createGun · createTerrainChain ·
-              spawn.* · mountAlpha() · Ink &amp; Bones · Box2D v3 · All 16+ Physical Laws
+              Rigid/Soft/Particle/Joint/Law solvers · createRagdoll · createVortex · createSoftBlob ·
+              createSoftGrid · createSoftRope · createSpinner · createChain · createWheeledVehicle ·
+              createGun · createTerrainChain · spawn.* · registerAssets · setActiveScriptDirectory ·
+              mountAlpha() · alpha-engine/presets · Ink &amp; Bones (+ namespace) · Box2D v3
             </div>
           </div>
 
@@ -238,17 +616,48 @@ export default function ExportProjectModal({
             <div className="rounded-lg border border-emerald-500/50 bg-emerald-950/35 p-3.5 text-emerald-100 space-y-2">
               <div className="flex items-center gap-2 font-semibold text-emerald-300">
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Downloaded {result.archiveName}</span>
+                <span>
+                  {result.writtenToDirectory
+                    ? `Synced directly to ${result.archiveName}`
+                    : `Downloaded ${result.archiveName}`}
+                </span>
               </div>
-              <div className="text-[11px] text-emerald-100/85 font-mono">
-                {result.stats.totalTextFiles} files bundled · {result.stats.engineModules} Alpha
-                modules · {result.stats.inkModules} Ink &amp; Bones modules ·{' '}
-                {result.stats.userCodeFiles} project scripts · {result.stats.assetCount} assets
+              <div className="text-[11px] text-emerald-100/90 font-mono space-y-1">
+                <div>
+                  {result.stats.totalTextFiles} files written · {result.stats.sceneCount ?? 1} scene(s) ·{' '}
+                  {result.stats.userCodeFiles} scripts · {result.stats.assetCount} assets ·{' '}
+                  {result.verifiedExports.missingExports === 0
+                    ? `Verified ${result.verifiedExports.checkedFiles} JS modules (0 missing exports)`
+                    : `${result.verifiedExports.missingExports} export issues`}
+                </div>
+                {result.pipelineReport && (
+                  <div className="text-emerald-200/80">
+                    Pipeline: {result.pipelineReport.stages.length}/11 stages passed ·{' '}
+                    {result.pipelineReport.dependencies.resolvedModulesCount} scene deps · strict tsc &amp; security verified
+                  </div>
+                )}
+                {result.engineUpToDate && result.stats.engineBytesSkipped > 0 && (
+                  <div className="text-sky-300">
+                    Reused existing alpha-engine/ — skipped {formatBytes(result.stats.engineBytesSkipped)} of engine source!
+                  </div>
+                )}
               </div>
-              {mode === 'project' && (
-                <div className="text-[11px] text-slate-200 bg-slate-950/60 rounded p-2 font-mono space-y-1">
-                  <div># Instant launch (no npm install): npx serve .</div>
-                  <div># TypeScript + Vite dev: npm install &amp;&amp; npm run dev</div>
+              {mode !== 'library' && (
+                <div className="text-[11px] text-slate-200 bg-slate-950/60 rounded p-2.5 font-mono space-y-1">
+                  <div className="text-sky-300 font-sans font-semibold text-[11px] mb-1">
+                    Open folder in VS Code and press Ctrl+Shift+B (Cmd+Shift+B on Mac) to build &amp; view output:
+                  </div>
+                  {mode === 'workspace' ? (
+                    <>
+                      <div># From workspace root or project subfolder: npm start</div>
+                      <div># Or typecheck &amp; bundle all projects: npm run build</div>
+                    </>
+                  ) : (
+                    <>
+                      <div># Auto-install, typecheck, build &amp; open browser: npm start</div>
+                      <div># Or build bundle only into ./build: npm run build</div>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -273,13 +682,23 @@ export default function ExportProjectModal({
             {isExporting ? (
               <>
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>Bundling Alpha Library…</span>
+                <span>Verifying &amp; Exporting…</span>
               </>
             ) : (
               <>
                 <Download className="w-3.5 h-3.5" />
                 <span>
-                  {mode === 'library' ? 'Download alpha-engine.zip' : 'Export Standalone ZIP'}
+                  {mode === 'library'
+                    ? 'Download alpha-engine.zip'
+                    : mode === 'workspace'
+                    ? rootHandle
+                      ? willSkipEngine
+                        ? 'Sync Project Only to Root'
+                        : 'Install Engine + Sync Project'
+                      : willSkipEngine
+                      ? 'Download Project-Only ZIP'
+                      : 'Download Workspace Starter ZIP'
+                    : 'Export Standalone ZIP'}
                 </span>
               </>
             )}
