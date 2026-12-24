@@ -52,6 +52,11 @@ export interface RigidBodyConfig {
   linearDamping?: number;
   angularDamping?: number;
   gravityScale?: number;
+  /**
+   * Configurable rigidness in [0, 1] (0 = highly flexible/compliant, 1 = highly rigid).
+   * Separate from density, mass, strength, and fracture resistance.
+   */
+  rigidness?: number;
   layer?: number;
   mask?: number;
   /** Negative groupIndex prevents self-collision among bodies sharing the same negative group (Box2D rule) */
@@ -61,6 +66,14 @@ export interface RigidBodyConfig {
   sprite?: string | SpriteConfig;
   windowId?: string;
   userData?: Record<string, unknown>;
+}
+
+export type BodyTypeOption = 'dynamic' | 'static' | 'kinematic' | 'sensor';
+
+export interface CreateBodyConfig extends Partial<Omit<RigidBodyConfig, 'shape' | 'position'>> {
+  type?: BodyTypeOption;
+  shape?: BodyShapeType;
+  position?: IVec2;
 }
 
 export interface SpriteConfig {
@@ -153,10 +166,17 @@ export interface SoftBodyConfig {
   damping?: number;
   /** Internal gas pressure coefficient (for pressurized blobs) */
   pressure?: number;
+  /**
+   * Configurable rigidness in [0, 1] (0 = highly flexible/squishy, 1 = highly rigid/stiff).
+   * Controls spring stiffness, damping ratio, and strain-limiting iterations independently of mass/density/tear strength.
+   */
+  rigidness?: number;
   /** Optional strain limit before springs break (e.g. 2.5 = 250% rest length) */
   tearThreshold?: number;
   /** Pin indices (e.g. [0] or top corners of cloth) */
   pinnedIndices?: number[];
+  /** Optional sprite texture mapped via UV coordinates onto deformed softbody triangles */
+  sprite?: string | SpriteConfig;
   restitution?: number;
   friction?: number;
   color?: string;
@@ -172,8 +192,12 @@ export interface WindowConfig {
   title?: string;
   x?: number;
   y?: number;
+  /** Breadth (horizontal span) of the physics simulation & collision area */
   width: number;
+  /** Length/height (vertical span) of the physics simulation & collision area */
   height: number;
+  /** Output window size declared in "%" (e.g. "100%"). 100% covers the entire device screen in landscape mode. */
+  size?: string | number;
   wallMode?: WindowWallMode;
   wallRestitution?: number;
   wallFriction?: number;
@@ -275,6 +299,8 @@ export interface JointConfig {
   maxForce?: number;
   maxTorque?: number;
   correctionFactor?: number;
+  /** Optional joint rigidness in [0, 1] (0 = compliant/soft constraint, 1 = rigid constraint) */
+  rigidness?: number;
 }
 
 export interface ParticleConfig {
@@ -401,6 +427,8 @@ export interface SimulationMetrics {
   softBodyCount: number;
   softNodeCount: number;
   particleCount: number;
+  fluidParticleCount?: number;
+  fragmentCount?: number;
   jointCount: number;
   activeCollisionCount: number;
   kineticEnergy: number;
@@ -418,4 +446,6 @@ export interface DebugRenderOptions {
   showSoftStrain: boolean;
   showRigs: boolean;
   showTelemetryOverlay: boolean;
+  showFluidDebug?: boolean;
+  showDestructionDebug?: boolean;
 }

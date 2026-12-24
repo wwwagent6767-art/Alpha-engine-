@@ -364,10 +364,14 @@ test('Multi-scene discovery & 11-stage export output enforces strict TS, removes
   assert.equal(tsConfig.compilerOptions.strict, true);
   assert.equal(tsConfig.compilerOptions.noImplicitAny, true);
 
-  // Zero user background editing UI in index.html / main.ts, while developer background code stays in scene file
+  // Zero user background editing or spawning UI in index.html / main.ts, while developer background code stays in scene file
   const htmlLower = res.files['index.html'].toLowerCase();
   assert.equal(htmlLower.includes('type="color"'), false);
   assert.equal(htmlLower.includes('background color'), false);
+  assert.equal(htmlLower.includes('data-alpha-tool'), false);
+  assert.equal(htmlLower.includes('id="btn-play"'), false);
+  assert.equal(res.pipelineReport.security.backgroundEditingUiRemoved, true);
+  assert.equal(res.pipelineReport.security.objectSpawningUiRemoved, true);
   assert.equal(res.files['project/scenes/custom_arena.ts'].includes('#123456'), true);
   assert.equal(res.files['project/scenes/custom_arena.ts'].includes('assets/bg/arena sky.png'), true);
 
@@ -376,6 +380,40 @@ test('Multi-scene discovery & 11-stage export output enforces strict TS, removes
   assert.equal(lib.indexExportNames.includes('registerAssets'), true);
   assert.equal(lib.indexExportNames.includes('mountAlpha'), true);
   assert.equal(lib.indexExportNames.includes('setActiveScriptDirectory'), true);
+  assert.equal(lib.indexExportNames.includes('computeViewportTransform'), true);
+});
+
+test('Window size (%) controls output viewport separately from physics breadth/length (width/height)', async () => {
+  const lib = buildStandaloneAlphaLibrary(REPO_ROOT);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-size-test-'));
+  try {
+    materializeTextFiles(tmpDir, lib.files);
+    const alpha = await import(pathToFileURL(path.join(tmpDir, 'alpha-engine/dist/index.js')).href);
+    const { World, computeViewportTransform } = alpha;
+
+    const w = new World({ width: 1000, height: 500, size: '80%' });
+    assert.equal(w.size, '80%');
+    assert.equal(w.getSizePercent(), 80);
+    assert.deepEqual(w.getPhysicsBounds(), { x: 0, y: 0, width: 1000, height: 500 });
+
+    // Changing output size (%) leaves physics collision area intact
+    w.setSize('65%');
+    assert.equal(w.getSizePercent(), 65);
+    assert.equal(w.windows[0].size, '65%');
+    assert.deepEqual(w.getPhysicsBounds(), { x: 0, y: 0, width: 1000, height: 500 });
+
+    // Changing physics width/height via setWindowProperties updates collision bounds independently of size
+    w.setWindowProperties('main', { width: 1400, height: 700, size: '100%' });
+    assert.equal(w.getSizePercent(), 100);
+    assert.deepEqual(w.getPhysicsBounds(), { x: 0, y: 0, width: 1400, height: 700 });
+
+    const xform = computeViewportTransform(1280, 800, w.getPhysicsBounds());
+    assert.equal(Math.abs(xform.scale - 1280 / 1400) < 1e-9, true);
+    assert.equal(Math.abs(xform.offsetX) < 1e-9, true);
+    assert.equal(Math.abs(xform.offsetY - 80) < 1e-9, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('Standalone Media Resolver enforces manifest membership, subdirectory relative URLs, and path safety', async () => {

@@ -396,42 +396,49 @@ async function main() {
 
     const colorInputCount = await pageA.locator('input[type="color"]').count();
     assert.equal(colorInputCount, 0, 'Standalone player must not expose background color pickers');
+    const spawnToolCount = await pageA.locator('[data-alpha-tool]').count();
+    assert.equal(spawnToolCount, 0, 'Standalone player must not expose object-spawning toolbar buttons');
+    const controlChromeCount = await pageA.locator('#btn-play, #btn-step, #btn-reset, #metric-time, #scene-select').count();
+    assert.equal(controlChromeCount, 0, 'Standalone player must show only the output window');
 
     const scene1Info = await pageA.evaluate(() => {
       const canvas = document.getElementById('alpha-canvas');
       const ctx = canvas.getContext('2d');
       const px = Array.from(ctx.getImageData(4, 4, 1, 1).data);
-      const timeText = document.getElementById('metric-time')?.textContent || '';
-      const bodiesText = document.getElementById('metric-bodies')?.textContent || '';
-      const titleText = document.getElementById('scene-title')?.textContent || '';
-      return { px, timeText, bodiesText, titleText, aspect: canvas.style.aspectRatio };
+      const rect = canvas.getBoundingClientRect();
+      const metrics = window.alphaRuntime.getMetrics();
+      const bounds = window.alphaRuntime.getWorld().getPhysicsBounds();
+      const sizePct = window.alphaRuntime.getWorld().getSizePercent();
+      return {
+        px,
+        title: document.title,
+        simTime: metrics.time,
+        bodyCount: metrics.rigidBodyCount,
+        bounds,
+        sizePct,
+        rect: { width: Math.round(rect.width), height: Math.round(rect.height) },
+      };
     });
 
-    assert.match(scene1Info.titleText, /Custom Arena Alpha/);
-    assert.deepEqual(scene1Info.px, [255, 255, 255, 255], 'Scene 1 backgroundImage should draw on canvas');
-    assert.ok(parseFloat(scene1Info.timeText) > 0, `Sim time should advance, got "${scene1Info.timeText}"`);
+    assert.match(scene1Info.title, /Custom Arena Alpha/);
+    assert.equal(scene1Info.sizePct, 100);
+    assert.deepEqual(scene1Info.bounds, { x: 0, y: 0, width: 1024, height: 640 });
+    assert.equal(scene1Info.rect.width, 1280, '100% size must cover full landscape screen width');
+    assert.equal(scene1Info.rect.height, 800, '100% size must cover full landscape screen height');
+    assert.deepEqual(scene1Info.px, [255, 255, 255, 255], 'Scene 1 backgroundImage should draw on full-screen canvas');
+    assert.ok(scene1Info.simTime > 0, `Sim time should advance, got ${scene1Info.simTime}`);
+    assert.ok(scene1Info.bodyCount >= 2, `Expected >= 2 rigid bodies, got ${scene1Info.bodyCount}`);
 
-    const initialBodies = parseInt(scene1Info.bodiesText.split('/')[0], 10);
-    assert.ok(initialBodies >= 2, `Expected >= 2 rigid bodies, got "${scene1Info.bodiesText}"`);
-
-    // Click with box tool to spawn a rigid body
-    await pageA.click('button[data-alpha-tool="box"]');
+    // Clicking on canvas in standalone output must NOT spawn objects
     const box = await pageA.locator('#alpha-canvas').boundingBox();
     assert.ok(box, 'Canvas bounding box missing');
     await pageA.mouse.click(box.x + box.width * 0.3, box.y + box.height * 0.3);
     await pageA.waitForTimeout(150);
 
-    const afterBoxBodies = await pageA.evaluate(() => {
-      const txt = document.getElementById('metric-bodies')?.textContent || '';
-      return parseInt(txt.split('/')[0], 10);
-    });
-    assert.ok(
-      afterBoxBodies > initialBodies,
-      `Box click should spawn a rigid body (${initialBodies} -> ${afterBoxBodies})`
-    );
+    const afterClickBodies = await pageA.evaluate(() => window.alphaRuntime.getMetrics().rigidBodyCount);
+    assert.equal(afterClickBodies, scene1Info.bodyCount, 'Canvas click in exported build must not spawn bodies');
 
-    // Drag gesture + synthetic TouchEvents
-    await pageA.click('button[data-alpha-tool="drag"]');
+    // Drag gesture + synthetic TouchEvents work cleanly
     await pageA.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.4);
     await pageA.mouse.down();
     await pageA.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.35, { steps: 5 });
@@ -449,40 +456,66 @@ async function main() {
       canvas.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], targetTouches: [], changedTouches: [makeTouch(cx + 30, cy - 20)] }));
     });
 
-    // Pause, Step, Reset
-    await pageA.click('#btn-play');
-    const pausedLabel = await pageA.textContent('#btn-play');
-    assert.equal(pausedLabel?.trim(), 'Play');
-    const timePaused = await pageA.textContent('#metric-time');
-    await pageA.click('#btn-step');
-    const timeStepped = await pageA.textContent('#metric-time');
-    assert.notEqual(timeStepped, timePaused, 'Step should advance simulation time while paused');
-    await pageA.click('#btn-reset');
+    // Changing world size (%) must resize the whole output window without altering physics width/height
+    await pageA.evaluate(() => {
+      window.alphaRuntime.getWorld().setSize('75%');
+    });
     await pageA.waitForTimeout(200);
+    const resizedInfo = await pageA.evaluate(() => {
+      const canvas = document.getElementById('alpha-canvas');
+      const rect = canvas.getBoundingClientRect();
+      return {
+        rect: { width: Math.round(rect.width), height: Math.round(rect.height) },
+        bounds: window.alphaRuntime.getWorld().getPhysicsBounds(),
+      };
+    });
+    assert.equal(resizedInfo.rect.width, 960, '75% size on 1280px must resize output width to 960px');
+    assert.equal(resizedInfo.rect.height, 600, '75% size on 800px must resize output height to 600px');
+    assert.deepEqual(resizedInfo.bounds, { x: 0, y: 0, width: 1024, height: 640 }, 'Physics collision area must stay 1024x640');
+
+    // Reset back to 100% and verify portrait screen forces landscape layout covering the whole screen
+    await pageA.evaluate(() => {
+      window.alphaRuntime.getWorld().setSize('100%');
+    });
+    await pageA.setViewportSize({ width: 400, height: 800 });
+    await pageA.waitForTimeout(200);
+    const portraitInfo = await pageA.evaluate(() => {
+      const canvas = document.getElementById('alpha-canvas');
+      const rect = canvas.getBoundingClientRect();
+      return {
+        rotated: canvas.dataset.alphaRotated,
+        offsetWidth: canvas.offsetWidth,
+        offsetHeight: canvas.offsetHeight,
+        visualWidth: Math.round(rect.width),
+        visualHeight: Math.round(rect.height),
+      };
+    });
+    assert.equal(portraitInfo.rotated, 'true', 'Portrait viewport must orient output stage in landscape');
+    assert.equal(portraitInfo.offsetWidth, 800, 'Landscape output width on 400x800 screen must be 800');
+    assert.equal(portraitInfo.offsetHeight, 400, 'Landscape output height on 400x800 screen must be 400');
+    assert.equal(portraitInfo.visualWidth, 400);
+    assert.equal(portraitInfo.visualHeight, 800);
+    await pageA.setViewportSize({ width: 1280, height: 800 });
 
     // Switch scene to scenes_second_scene (tests background #1e1b4b, JSON fetch, audio playback, resize)
-    await pageA.selectOption('#scene-select', 'scenes_second_scene');
+    await pageA.evaluate(() => window.switchAlphaScene('scenes_second_scene'));
     await pageA.waitForTimeout(300);
 
     const scene2Info = await pageA.evaluate(() => {
       const canvas = document.getElementById('alpha-canvas');
       const ctx = canvas.getContext('2d');
       const px = Array.from(ctx.getImageData(4, 4, 1, 1).data);
-      const titleText = document.getElementById('scene-title')?.textContent || '';
-      const badgeText = document.getElementById('scene-entry-badge')?.textContent || '';
       return {
         px,
-        titleText,
-        badgeText,
-        aspect: canvas.style.aspectRatio,
+        title: document.title,
+        bodyBg: getComputedStyle(document.body).backgroundColor,
         playedAudio: window.__playedAudioSrcs || [],
       };
     });
 
-    assert.equal(scene2Info.titleText, 'Second Scene');
-    assert.match(scene2Info.badgeText, /scenes\/second_scene\.ts/);
-    assert.equal(scene2Info.aspect, '1280 / 720');
+    assert.equal(scene2Info.title, 'Second Scene');
     assert.deepEqual(scene2Info.px, [30, 27, 75, 255], 'Scene 2 should render exact #1e1b4b background');
+    assert.equal(scene2Info.bodyBg, 'rgb(30, 27, 75)', 'Body background should match developer world background');
     assert.ok(
       scene2Info.playedAudio.some((u) => u.includes('assets/audio/boing.wav')),
       `Expected boing.wav audio play, got ${JSON.stringify(scene2Info.playedAudio)}`
@@ -721,7 +754,7 @@ window.__runLifecycle = async () => {
     await pageC.click('a[href="./alpha-two/build/index.html"]');
     await pageC.waitForURL(/\/alpha-two\/build\/index\.html$/);
     await pageC.waitForFunction(() => Boolean(window.alphaRuntime), null, { timeout: 15000 });
-    assert.equal(await pageC.textContent('#scene-title'), 'Second Scene');
+    assert.equal(await pageC.title(), 'Second Scene');
 
     // Now test --isolated -> back link auto-hides, zero 404s
     const isoProc = spawn(

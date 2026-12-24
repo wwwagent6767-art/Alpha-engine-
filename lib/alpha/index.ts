@@ -8,6 +8,8 @@ export {
   isFiniteNumber,
   safeNumber,
   safeDiv,
+  parseSizePercent,
+  formatSizePercent,
   aabbOverlaps,
   aabbContainsPoint,
   createBoxVertices,
@@ -26,8 +28,63 @@ export { ParticleSystem } from './particles';
 export type { Particle } from './particles';
 export { Joint } from './joints';
 export { AlphaWindow } from './window';
-export { World } from './world';
+export {
+  World,
+  ensureWorldCompatibility,
+  getSafePhysicsBounds,
+  getSafeSizePercent,
+} from './world';
 export type { WorldConfig } from './world';
+export {
+  AlphaConsole,
+  alphaConsole,
+  installGlobalConsole,
+} from './console';
+export type {
+  ConsoleLevel,
+  ConsoleSource,
+  ConsoleEntry,
+  ConsoleFilter,
+  AlphaConsoleOptions,
+} from './console';
+export {
+  DestructionManager,
+  signedPolygonArea,
+  polygonCentroid,
+  ensureCCW as ensurePolygonCCW,
+  clipPolygonByHalfPlane,
+  bodyShapeToLocalPolygon,
+  fragmentConvexPolygon,
+} from './destruction';
+export type {
+  DestructibleBodyConfig,
+  BreakableJointConfig,
+  DestructionManagerConfig,
+  DestructionEvent,
+  DestructionStats,
+} from './destruction';
+export { FluidSimulator } from './fluid';
+export type {
+  FluidParticle,
+  FluidEmitterConfig,
+  FluidContainerConfig,
+  FluidSimulatorConfig,
+  FluidStats,
+} from './fluid';
+export {
+  computeConvexHull,
+  extractColliderFromImageData,
+  generateEditableSoftMesh,
+  buildSpriteEntity,
+} from './nature';
+export type {
+  NatureMode,
+  SimpleImageData,
+  EditableMeshNode,
+  EditableMeshData,
+  SpriteNatureConfig,
+  NatureEntityHandle,
+} from './nature';
 export { AlphaGame, createInputState } from './game';
 export type {
   AlphaGameConfig,
@@ -38,8 +95,8 @@ export type {
   GameStatus,
   TouchPoint,
 } from './game';
-export { CanvasRenderer2D, DEFAULT_DEBUG_OPTIONS } from './renderer';
-export type { PointerDragVisual } from './renderer';
+export { CanvasRenderer2D, DEFAULT_DEBUG_OPTIONS, computeViewportTransform } from './renderer';
+export type { PointerDragVisual, WorldViewportTransform } from './renderer';
 export {
   SpatialHashGrid,
   bodyOverlapsCircle,
@@ -284,6 +341,8 @@ export type { AudioHandle, AssetCategory, AssetFile, ResolvedMediaAsset } from '
 
 export type {
   BodyShapeType,
+  BodyTypeOption,
+  CreateBodyConfig,
   PhysicsMaterial,
   RigidBodyConfig,
   SpriteConfig,

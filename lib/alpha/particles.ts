@@ -30,12 +30,15 @@ export class ParticleSystem {
   interactionPressure: number = 140;
   /** Inter-particle viscosity smoothing */
   viscosity: number = 0.08;
-  maxParticles: number = 1500;
+  maxParticles: number = Number.POSITIVE_INFINITY;
   /** Number of oldest particles evicted due to hitting maxParticles */
   recycledCount: number = 0;
 
   private getCapacityLimit(): number {
-    return clamp(Math.floor(Number.isFinite(this.maxParticles) ? this.maxParticles : 1500), 10, 20000);
+    if (!Number.isFinite(this.maxParticles) || this.maxParticles <= 0) {
+      return Number.POSITIVE_INFINITY;
+    }
+    return Math.max(1, Math.floor(this.maxParticles));
   }
 
   private createParticle(config: ParticleConfig): Particle {

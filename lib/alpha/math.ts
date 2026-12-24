@@ -22,6 +22,33 @@ export function safeDiv(num: number, denom: number, fallback: number = 0): numbe
   return Number.isFinite(result) ? result : fallback;
 }
 
+/** Parse output window size percentage (declared in "%", clamped 10..100; 100% = full landscape screen) */
+export function parseSizePercent(value: string | number | undefined, fallback: number = 100): number {
+  const safeFallback =
+    typeof fallback === 'number' && Number.isFinite(fallback)
+      ? Math.min(100, Math.max(10, fallback))
+      : 100;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return safeFallback;
+    return Math.min(100, Math.max(10, Math.round(value * 100) / 100));
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return safeFallback;
+    const match = trimmed.match(/^([+-]?(?:\d+\.?\d*|\.\d+))\s*%?$/);
+    if (!match) return safeFallback;
+    const num = Number(match[1]);
+    if (!Number.isFinite(num)) return safeFallback;
+    return Math.min(100, Math.max(10, Math.round(num * 100) / 100));
+  }
+  return safeFallback;
+}
+
+/** Format an output window size value as a canonical percentage string (e.g. "100%") */
+export function formatSizePercent(value: string | number | undefined, fallback: number = 100): string {
+  return `${parseSizePercent(value, fallback)}%`;
+}
+
 export class Vec2 implements IVec2 {
   x: number;
   y: number;

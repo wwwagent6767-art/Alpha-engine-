@@ -10,11 +10,15 @@ import {
   SoftNode,
   Vec2,
   World,
+  computeViewportTransform,
   createChain,
   createInputState,
   createRagdoll,
   createRegularPolygonVertices,
   createSpinner,
+  ensureWorldCompatibility,
+  getSafePhysicsBounds,
+  getSafeSizePercent,
 } from '@/lib/alpha';
 
 export type CanvasTool =
@@ -32,9 +36,62 @@ export type CanvasTool =
   | 'vortex'
   | 'particles';
 
+export type SceneOverlayComponentProps = {
+  world: World;
+  game: AlphaGame | null;
+};
+
+export type SceneOverlayUI =
+  | React.ReactNode
+  | React.ComponentType<SceneOverlayComponentProps>
+  | HTMLElement
+  | string
+  | null;
+
+class OverlayErrorBoundary extends React.Component<
+  { children: React.ReactNode; resetKey: unknown },
+  { error: Error | null }
+> {
+  constructor(props: { children: React.ReactNode; resetKey: unknown }) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.error('[Alpha UI Overlay]', error);
+  }
+
+  componentDidUpdate(prevProps: { resetKey: unknown }): void {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="pointer-events-auto m-3 max-w-md rounded border border-rose-500/60 bg-slate-950/90 px-3 py-2 text-xs text-rose-200 shadow-lg">
+          <div className="font-semibold text-rose-300">UI Overlay Error</div>
+          <div className="mt-1 font-mono text-[11px]">{this.state.error.message}</div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function isHTMLElementValue(val: unknown): val is HTMLElement {
+  return typeof HTMLElement !== 'undefined' && val instanceof HTMLElement;
+}
+
 interface SimulationCanvasProps {
   world: World;
   game: AlphaGame | null;
+  overlayUI?: SceneOverlayUI;
   isPlaying: boolean;
   tool: CanvasTool;
   debugOptions: DebugRenderOptions;
@@ -42,21 +99,24 @@ interface SimulationCanvasProps {
   onMetricsUpdate: () => void;
 }
 
-const LOGICAL_WIDTH = 900;
-const LOGICAL_HEIGHT = 540;
-
 export default function SimulationCanvas({
   world,
   game,
+  overlayUI = null,
   isPlaying,
   tool,
   debugOptions,
   stepTrigger,
   onMetricsUpdate,
 }: SimulationCanvasProps) {
+  ensureWorldCompatibility(world);
+
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const domOverlayHostRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<CanvasRenderer2D | null>(null);
   const inputStateRef = useRef<GameInputState | null>(null);
+  const [worldOverlayVersion, setWorldOverlayVersion] = React.useState(0);
   const dragTargetRef = useRef<
     | { kind: 'rigid'; body: RigidBody; localAnchor: Vec2; pointerWorld: Vec2 }
     | { kind: 'soft'; node: SoftNode; pointerWorld: Vec2 }
@@ -71,6 +131,7 @@ export default function SimulationCanvas({
   const onMetricsRef = useRef(onMetricsUpdate);
 
   useEffect(() => {
+    ensureWorldCompatibility(world);
     worldRef.current = world;
     gameRef.current = game;
     isPlayingRef.current = isPlaying;
@@ -94,6 +155,55 @@ export default function SimulationCanvas({
     }
   }, [world, game]);
 
+  // Re-sync HTML5 overlays mounted via world.mountHTML(...)
+  useEffect(() => {
+    if (typeof world.onHTMLOverlayChange !== 'function') return;
+    return world.onHTMLOverlayChange(() => {
+      setWorldOverlayVersion((v) => v + 1);
+    });
+  }, [world]);
+
+  // Mount native HTMLElement / HTML string overlays inside the exact same output window
+  useEffect(() => {
+    const host = domOverlayHostRef.current;
+    if (!host) return;
+    host.innerHTML = '';
+
+    const appended: Node[] = [];
+    const appendItem = (item: unknown) => {
+      if (isHTMLElementValue(item)) {
+        host.appendChild(item);
+        appended.push(item);
+      } else if (typeof item === 'string' && item.trim().length > 0) {
+        const wrapper = document.createElement('div');
+        wrapper.innerHTML = item;
+        while (wrapper.firstChild) {
+          const child = wrapper.firstChild;
+          host.appendChild(child);
+          appended.push(child);
+        }
+      }
+    };
+
+    const worldItems =
+      typeof world.getHTMLOverlays === 'function' ? world.getHTMLOverlays() : [];
+    for (const item of worldItems) {
+      appendItem(item);
+    }
+
+    if (isHTMLElementValue(overlayUI) || typeof overlayUI === 'string') {
+      appendItem(overlayUI);
+    }
+
+    return () => {
+      for (const node of appended) {
+        if (node.parentNode === host) {
+          host.removeChild(node);
+        }
+      }
+    };
+  }, [world, overlayUI, worldOverlayVersion]);
+
   // Handle single-step trigger when paused
   useEffect(() => {
     if (stepTrigger === 0) return;
@@ -110,9 +220,15 @@ export default function SimulationCanvas({
     if (!canvas) return Vec2.zero();
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return Vec2.zero();
-    const x = ((clientX - rect.left) / rect.width) * LOGICAL_WIDTH;
-    const y = ((clientY - rect.top) / rect.height) * LOGICAL_HEIGHT;
-    return new Vec2(x, y);
+    const viewW = canvas.clientWidth || rect.width;
+    const viewH = canvas.clientHeight || rect.height;
+    const canvasX = ((clientX - rect.left) / rect.width) * viewW;
+    const canvasY = ((clientY - rect.top) / rect.height) * viewH;
+    const xform = computeViewportTransform(viewW, viewH, getSafePhysicsBounds(worldRef.current));
+    return new Vec2(
+      (canvasX - xform.offsetX) / Math.max(1e-6, xform.scale),
+      (canvasY - xform.offsetY) / Math.max(1e-6, xform.scale)
+    );
   };
 
   // Keyboard listeners (capture phase) for Mini Games & canvas controls
@@ -557,13 +673,28 @@ export default function SimulationCanvas({
         });
       }
 
+      const container = stageContainerRef.current;
       const canvas = canvasRef.current;
+      const bounds = getSafePhysicsBounds(w);
+      const sizePct = getSafeSizePercent(w);
+      if (container) {
+        const nextWidthCss = `${sizePct}%`;
+        if (container.style.width !== nextWidthCss) {
+          container.style.width = nextWidthCss;
+        }
+      }
       if (canvas && rendererRef.current) {
+        const nextAspectCss = `${bounds.width} / ${bounds.height}`;
+        if (canvas.style.aspectRatio !== nextAspectCss) {
+          canvas.style.aspectRatio = nextAspectCss;
+        }
         const ctx = canvas.getContext('2d');
         if (ctx) {
           const dpr = window.devicePixelRatio || 1;
-          const targetW = LOGICAL_WIDTH * dpr;
-          const targetH = LOGICAL_HEIGHT * dpr;
+          const logicalW = Math.max(80, Math.round(canvas.clientWidth || bounds.width));
+          const logicalH = Math.max(80, Math.round(canvas.clientHeight || bounds.height));
+          const targetW = Math.max(1, Math.round(logicalW * dpr));
+          const targetH = Math.max(1, Math.round(logicalH * dpr));
           if (canvas.width !== targetW || canvas.height !== targetH) {
             canvas.width = targetW;
             canvas.height = targetH;
@@ -593,8 +724,8 @@ export default function SimulationCanvas({
           rendererRef.current.render(
             ctx,
             w,
-            LOGICAL_WIDTH,
-            LOGICAL_HEIGHT,
+            logicalW,
+            logicalH,
             debugRef.current,
             dragVisual,
             g,
@@ -648,19 +779,48 @@ export default function SimulationCanvas({
     }
   };
 
+  const physicsBounds = getSafePhysicsBounds(world);
+  const outputSizePct = getSafeSizePercent(world);
+
+  let renderedReactOverlay: React.ReactNode = null;
+  if (overlayUI && !isHTMLElementValue(overlayUI) && typeof overlayUI !== 'string') {
+    if (typeof overlayUI === 'function') {
+      const OverlayComp = overlayUI as React.ComponentType<SceneOverlayComponentProps>;
+      renderedReactOverlay = <OverlayComp world={world} game={game} />;
+    } else if (React.isValidElement(overlayUI) || Array.isArray(overlayUI)) {
+      renderedReactOverlay = overlayUI;
+    }
+  }
+
   return (
-    <div className="relative w-full overflow-hidden rounded-lg border border-slate-800 bg-[#0B111E]">
+    <div
+      ref={stageContainerRef}
+      style={{ width: `${outputSizePct}%` }}
+      className="relative mx-auto overflow-hidden rounded-lg border border-slate-800 bg-[#0B111E] transition-[width] duration-150"
+    >
       <canvas
         ref={canvasRef}
         tabIndex={0}
+        style={{ aspectRatio: `${physicsBounds.width} / ${physicsBounds.height}` }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
-        className={`block w-full aspect-[900/540] touch-none select-none outline-none focus:ring-1 focus:ring-sky-500/40 ${
+        className={`block w-full touch-none select-none outline-none focus:ring-1 focus:ring-sky-500/40 ${
           tool === 'drag' ? 'cursor-grab active:cursor-grabbing' : 'cursor-crosshair'
         }`}
       />
+      <div
+        data-alpha-ui-layer="true"
+        className="pointer-events-none absolute inset-0 z-10 overflow-auto [&_a]:pointer-events-auto [&_button]:pointer-events-auto [&_dialog]:pointer-events-auto [&_form]:pointer-events-auto [&_input]:pointer-events-auto [&_label]:pointer-events-auto [&_select]:pointer-events-auto [&_textarea]:pointer-events-auto [&_[data-interactive=true]]:pointer-events-auto [&_[role=dialog]]:pointer-events-auto"
+      >
+        <div ref={domOverlayHostRef} className="pointer-events-none contents" />
+        {renderedReactOverlay ? (
+          <OverlayErrorBoundary resetKey={overlayUI}>
+            {renderedReactOverlay}
+          </OverlayErrorBoundary>
+        ) : null}
+      </div>
     </div>
   );
 }

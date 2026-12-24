@@ -1,4 +1,4 @@
-import { IVec2, Vec2, clamp } from './math';
+import { IVec2, Vec2, clamp, formatSizePercent, parseSizePercent } from './math';
 import type { Particle } from './particles';
 import type { RigidBody } from './rigidBody';
 import type { SoftBody } from './softBody';
@@ -11,8 +11,12 @@ export class AlphaWindow {
   title: string;
   x: number;
   y: number;
+  /** Breadth of the physics collision area */
   width: number;
+  /** Length/height of the physics collision area */
   height: number;
+  /** Output window size declared in "%" (100% = whole device screen in landscape mode) */
+  size: string;
   wallMode: WindowWallMode;
   wallRestitution: number;
   wallFriction: number;
@@ -29,6 +33,7 @@ export class AlphaWindow {
     this.y = config.y ?? 0;
     this.width = Math.max(80, config.width);
     this.height = Math.max(80, config.height);
+    this.size = formatSizePercent(config.size, 100);
     this.wallMode = config.wallMode ?? 'solid';
     this.wallRestitution = config.wallRestitution ?? 0.45;
     this.wallFriction = config.wallFriction ?? 0.25;
@@ -37,6 +42,19 @@ export class AlphaWindow {
     this.borderColor = config.borderColor ?? 'rgba(56, 189, 248, 0.35)';
     this.gravityOverride = config.gravityOverride ? Vec2.from(config.gravityOverride) : null;
     this.pressureMultiplier = config.pressureMultiplier ?? 1;
+  }
+
+  get sizePercent(): number {
+    return parseSizePercent(this.size, 100);
+  }
+
+  setSize(size: string | number): void {
+    this.size = formatSizePercent(size, this.sizePercent);
+  }
+
+  setDimensions(width: number, height: number): void {
+    if (Number.isFinite(width)) this.width = Math.max(80, width);
+    if (Number.isFinite(height)) this.height = Math.max(80, height);
   }
 
   get left(): number {

@@ -4,6 +4,101 @@ import React from 'react';
 
 const API_SECTIONS = [
   {
+    title: 'Developer Console, Rigidness & createBody()',
+    snippet: `import { alphaConsole, World } from 'alpha';
+
+alphaConsole.log('World initialized', { bodies: 4 });
+alphaConsole.info('Info');
+alphaConsole.debug('Debug payload', { dt: 1 / 60 });
+alphaConsole.warn('Low memory warning');
+alphaConsole.error(new Error('Something failed'));
+
+// createBody supports 'dynamic' | 'static' | 'kinematic' | 'sensor' + rigidness (0..1)
+const rubber = world.createBody({
+  type: 'dynamic',
+  shape: 'box',
+  position: { x: 240, y: 120 },
+  rigidness: 0.15, // 0 = highly flexible/compliant, 1 = rigid/stiff
+});
+rubber.setRigidness(0.85);`,
+  },
+  {
+    title: 'Native JS/TS Built-ins, HTML5 & React TSX (Same Output Window)',
+    snippet: `import { useState } from 'react';
+import { World } from 'alpha';
+
+// Full native JS/TS libs work out of the box: Math, Date, JSON, Map, Set, Promise, console, etc.
+// console.log/info/debug/warn/error mirror directly into Alpha's Developer Console.
+export function build() {
+  const world = new World({ width: 900, height: 540 });
+  const r = Math.round(24 + Math.sin(Math.PI / 3) * 12);
+  console.log('Radius from Math:', r);
+
+  // Option A: Mount standard HTML5 elements directly on the world
+  const btn = document.createElement('button');
+  btn.textContent = 'Spawn';
+  btn.onclick = () => world.createBody({ type: 'dynamic', shape: 'circle', radius: r, position: { x: 450, y: 100 } });
+  world.mountHTML(btn);
+
+  // Option B: Return a React component/JSX overlay rendered inside the SAME output window
+  function Overlay() {
+    const [open, setOpen] = useState(false);
+    return (
+      <div>
+        <h2>HUD</h2>
+        <button onClick={() => setOpen(true)}>Dialog</button>
+        <dialog open={open}><p>Live over physics!</p><button onClick={() => setOpen(false)}>Close</button></dialog>
+      </div>
+    );
+  }
+  return { world, ui: Overlay };
+}`,
+  },
+  {
+    title: 'Destructible World (Deferred Fragmentation & Breakable Joints)',
+    snippet: `// Make any rigid body destructible with collision-based damage
+world.destruction.maxFragments = Infinity; // unlimited by default (pass number to cap)
+world.destruction.makeDestructible(crateBody, {
+  maxHealth: 80,
+  damageThreshold: 90,
+  fragmentCount: 5,
+  fragmentLife: 12, // seconds (0 = permanent)
+  shatterImpulse: 110,
+});
+world.destruction.makeBreakableJoint(ropeJoint, {
+  maxImpulse: 2200,
+  maxStretch: 36,
+});
+// Manual shatter (always deferred safely until after stepSub):
+world.destruction.shatterBody(crateBody);`,
+  },
+  {
+    title: 'SPH 2D Fluid Simulator (Separate from ParticleSystem)',
+    snippet: `world.fluid.setMaxParticles(Infinity); // unlimited by default (0 or Infinity = uncapped)
+world.fluid.gasConstant = 1800;   // pressure stiffness
+world.fluid.viscosity = 140;      // dynamic viscosity
+world.fluid.surfaceTension = 0.35;
+world.fluid.addContainer({ x: 60, y: 260, width: 360, height: 240 });
+world.fluid.spawnBlock(140, 290, 9, 6, 15, '#38BDF8');
+world.fluid.addEmitter({
+  x: 240, y: 110, direction: { x: 0.1, y: 1 }, speed: 220, rate: 28,
+});`,
+  },
+  {
+    title: 'Nature: Image to Physics (rigid | softbody | ragdoll)',
+    snippet: `const softSprite = world.createSprite({
+  image: 'assets/sprites/bird_hero.svg',
+  nature: 'softbody', // 'rigid' | 'softbody' | 'ragdoll'
+  position: { x: 450, y: 180 },
+  width: 110, height: 110,
+  rigidness: 0.4,
+  meshCols: 4, meshRows: 4,
+  pinnedIndices: [0, 3],
+});
+softSprite.updateMeshNode(1, { x: 450, y: 130 });
+// Note: Flat single images in 'ragdoll' mode map to torso; supply boneSprites for full limbs.`,
+  },
+  {
     title: 'Imported Images, Sprites, Ragdolls & Conditional Audio',
     snippet: `import { createRagdoll, playAudio, stopAudio, stopAllAudio, listAssets } from 'alpha';
 

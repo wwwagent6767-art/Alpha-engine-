@@ -30,9 +30,20 @@ const sourceFileCache = new Map<string, CachedFileEntry>();
 
 const ASSET_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif|wav|mp3|ogg|m4a|aac|flac|weba|webm|opus)$/i;
 const SCRIPT_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'];
-const MAX_SINGLE_FILE_BYTES = 400_000;
-const MAX_TOTAL_FILES = 500;
-const MAX_TOTAL_PAYLOAD_BYTES = 4_000_000;
+const MAX_SINGLE_FILE_BYTES = 16_000_000;
+const MAX_TOTAL_FILES = Number.POSITIVE_INFINITY;
+const MAX_TOTAL_PAYLOAD_BYTES = 64_000_000;
+
+/** Detect unambiguous JSX syntax so unsaved playground scripts with HTML5/React tags compile as TSX automatically. */
+function containsJsxSyntax(code: string): boolean {
+  const withoutComments = code
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  if (/<\s*>\s*[\s\S]*?<\s*\/\s*>/.test(withoutComments)) return true;
+  if (/<\/[A-Za-z][A-Za-z0-9._-]*\s*>/.test(withoutComments)) return true;
+  if (/<[A-Za-z][A-Za-z0-9._-]*(?:\s+[^<>]*?)?\/>/.test(withoutComments)) return true;
+  return false;
+}
 
 function getCachedSourceFile(
   fileName: string,
@@ -172,10 +183,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const entryPath =
+    const rawEntryPath =
       typeof body.entryPath === 'string' && body.entryPath.trim().length > 0
         ? normalizePosix(body.entryPath)
         : '__playground_user__.ts';
+    const entryPath =
+      rawEntryPath === '__playground_user__.ts' && containsJsxSyntax(userCode)
+        ? '__playground_user__.tsx'
+        : rawEntryPath;
 
     if (!entryPath) {
       return NextResponse.json(
@@ -221,7 +236,7 @@ export async function POST(req: NextRequest) {
 
     if (body.files && typeof body.files === 'object' && !Array.isArray(body.files)) {
       const entries = Object.entries(body.files as Record<string, unknown>);
-      if (entries.length > MAX_TOTAL_FILES) {
+      if (Number.isFinite(MAX_TOTAL_FILES) && entries.length > MAX_TOTAL_FILES) {
         return NextResponse.json(
           {
             ok: false,
@@ -285,6 +300,13 @@ export async function POST(req: NextRequest) {
     const alphaIndexPath = path.join(projectRoot, 'lib', 'alpha', 'index.ts');
     const inkAndBonesIndexPath = path.join(projectRoot, 'ink-and-bones-main', 'src', 'index.ts');
     const tsLibDir = path.join(projectRoot, 'node_modules', 'typescript', 'lib');
+    const externalTypeMap: Record<string, string> = {
+      react: path.join(projectRoot, 'node_modules', '@types', 'react', 'index.d.ts'),
+      'react/jsx-runtime': path.join(projectRoot, 'node_modules', '@types', 'react', 'jsx-runtime.d.ts'),
+      'react/jsx-dev-runtime': path.join(projectRoot, 'node_modules', '@types', 'react', 'jsx-dev-runtime.d.ts'),
+      'react-dom': path.join(projectRoot, 'node_modules', '@types', 'react-dom', 'index.d.ts'),
+      'react-dom/client': path.join(projectRoot, 'node_modules', '@types', 'react-dom', 'client.d.ts'),
+    };
 
     // Map virtual TypeScript file paths -> source text (and real rel path if applicable)
     const virtualSources = new Map<string, string>();
@@ -408,6 +430,14 @@ export async function POST(req: NextRequest) {
           extension: ts.Extension.Ts,
         };
       }
+      const mappedTypeFile = externalTypeMap[modName];
+      if (mappedTypeFile && fs.existsSync(mappedTypeFile)) {
+        return {
+          resolvedFileName: mappedTypeFile,
+          isExternalLibraryImport: true,
+          extension: ts.Extension.Dts,
+        };
+      }
 
       const normContaining = path.normalize(containingFile);
       const fromVfs = isWithinVfs(normContaining, vfsRoot);
@@ -439,6 +469,8 @@ export async function POST(req: NextRequest) {
               isExternalLibraryImport: false,
               extension: codeTarget.vPath.endsWith('.tsx')
                 ? ts.Extension.Tsx
+                : codeTarget.vPath.endsWith('.jsx')
+                ? ts.Extension.Jsx
                 : codeTarget.vPath.endsWith('.js') || codeTarget.vPath.endsWith('.mjs') || codeTarget.vPath.endsWith('.cjs')
                 ? ts.Extension.Js
                 : ts.Extension.Ts,
@@ -472,19 +504,35 @@ export async function POST(req: NextRequest) {
           };
         }
       }
+      const nodeResolved = ts.resolveModuleName(
+        modName,
+        normContaining,
+        {
+          moduleResolution: ts.ModuleResolutionKind.Node10,
+          esModuleInterop: true,
+          baseUrl: projectRoot,
+        },
+        ts.sys
+      );
+      if (nodeResolved.resolvedModule) {
+        return nodeResolved.resolvedModule;
+      }
       return undefined;
     };
 
     const compilerOptions: ts.CompilerOptions = {
-      target: ts.ScriptTarget.ES2020,
+      target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.CommonJS,
       moduleResolution: ts.ModuleResolutionKind.Node10,
       strict: true,
       noImplicitAny: true,
       esModuleInterop: true,
+      allowSyntheticDefaultImports: true,
       skipLibCheck: true,
       allowJs: true,
-      lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+      jsx: ts.JsxEmit.ReactJSX,
+      jsxImportSource: 'react',
+      lib: ['lib.es2023.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
       noEmitOnError: true,
     };
 
@@ -575,7 +623,11 @@ export async function POST(req: NextRequest) {
       let file: string | undefined;
       if (d.file) {
         const vName = path.normalize(d.file.fileName);
-        file = virtualToRel.get(vName) ?? (entryPath === '__playground_user__.ts' ? 'Editor' : entryPath);
+        file =
+          virtualToRel.get(vName) ??
+          (entryPath === '__playground_user__.ts' || entryPath === '__playground_user__.tsx'
+            ? 'Editor'
+            : entryPath);
         if (d.start !== undefined) {
           const pos = d.file.getLineAndCharacterOfPosition(d.start);
           line = pos.line + 1;

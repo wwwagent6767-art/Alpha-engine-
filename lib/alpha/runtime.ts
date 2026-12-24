@@ -1,12 +1,13 @@
 import { type AlphaTool, spawnToolObject } from './builders';
+import { alphaConsole } from './console';
 import { type AlphaGame, type GameInputState, createInputState } from './game';
 import { Vec2 } from './math';
 import { stopAllAudio } from './media';
-import { CanvasRenderer2D, DEFAULT_DEBUG_OPTIONS, type PointerDragVisual } from './renderer';
+import { CanvasRenderer2D, DEFAULT_DEBUG_OPTIONS, computeViewportTransform, type PointerDragVisual } from './renderer';
 import type { RigidBody } from './rigidBody';
 import type { SoftNode } from './softBody';
 import type { DebugRenderOptions, SimulationMetrics } from './types';
-import { World } from './world';
+import { World, ensureWorldCompatibility, getSafePhysicsBounds } from './world';
 
 export interface AlphaRuntimeOptions {
   /** Initial simulation world. */
@@ -31,6 +32,10 @@ export interface AlphaRuntimeOptions {
   onError?: (error: Error) => void;
   /** Allow interactive spring-tether dragging when tool === 'drag' (default true). */
   enableDrag?: boolean;
+  /** Allow interactive spawning of physics objects via tools (default true; false in standalone player). */
+  allowSpawning?: boolean;
+  /** Resize canvas raster continuously to match CSS container dimensions (for % size fullscreen output windows). */
+  fillContainer?: boolean;
   /** Attach keyboard & blur listeners on `window` (default true). */
   bindKeyboard?: boolean;
 }
@@ -103,6 +108,8 @@ export function mountAlpha(
 
   const hasExplicitWidth = typeof options.width === 'number';
   const hasExplicitHeight = typeof options.height === 'number';
+  const fillContainer = options.fillContainer ?? false;
+  const allowSpawning = options.allowSpawning ?? true;
   let logicalWidth = sanitizeDimension(
     options.width ?? options.world.windows[0]?.width,
     900
@@ -111,13 +118,27 @@ export function mountAlpha(
     options.height ?? options.world.windows[0]?.height,
     540
   );
+  const measureContainerSize = (): void => {
+    if (!fillContainer) return;
+    const rawW = (canvas as { offsetWidth?: number }).offsetWidth || canvas.clientWidth;
+    const rawH = (canvas as { offsetHeight?: number }).offsetHeight || canvas.clientHeight;
+    if (typeof rawW === 'number' && Number.isFinite(rawW) && rawW >= 64) {
+      logicalWidth = Math.round(rawW);
+    }
+    if (typeof rawH === 'number' && Number.isFinite(rawH) && rawH >= 64) {
+      logicalHeight = Math.round(rawH);
+    }
+  };
+  measureContainerSize();
+
   const enableDrag = options.enableDrag ?? true;
   const bindKeyboard = options.bindKeyboard ?? true;
 
   let currentWorld: World = options.world;
+  ensureWorldCompatibility(currentWorld);
   let currentGame: AlphaGame | null = options.game ?? null;
   let playing = options.autoPlay ?? true;
-  let activeTool: AlphaTool = options.tool ?? 'drag';
+  let activeTool: AlphaTool = allowSpawning ? (options.tool ?? 'drag') : 'drag';
   let debugOptions: DebugRenderOptions = {
     ...DEFAULT_DEBUG_OPTIONS,
     ...(options.debugOptions ?? {}),
@@ -154,8 +175,22 @@ export function mountAlpha(
   const toWorldPoint = (clientX: number, clientY: number): Vec2 => {
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return Vec2.zero();
-    const x = ((clientX - rect.left) / rect.width) * logicalWidth;
-    const y = ((clientY - rect.top) / rect.height) * logicalHeight;
+    const isRotated = canvas.dataset?.alphaRotated === 'true';
+    const normX = isRotated
+      ? (clientY - rect.top) / rect.height
+      : (clientX - rect.left) / rect.width;
+    const normY = isRotated
+      ? 1 - (clientX - rect.left) / rect.width
+      : (clientY - rect.top) / rect.height;
+    const canvasX = normX * logicalWidth;
+    const canvasY = normY * logicalHeight;
+    const xform = computeViewportTransform(
+      logicalWidth,
+      logicalHeight,
+      getSafePhysicsBounds(currentWorld)
+    );
+    const x = (canvasX - xform.offsetX) / Math.max(1e-6, xform.scale);
+    const y = (canvasY - xform.offsetY) / Math.max(1e-6, xform.scale);
     return new Vec2(x, y);
   };
 
@@ -281,6 +316,10 @@ export function mountAlpha(
           pointerWorld: pt,
         };
       }
+      return;
+    }
+
+    if (!allowSpawning) {
       return;
     }
 
@@ -432,6 +471,9 @@ export function mountAlpha(
 
   const renderFrame = () => {
     if (destroyed) return;
+    if (fillContainer) {
+      measureContainerSize();
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -510,10 +552,9 @@ export function mountAlpha(
     } catch (err) {
       playing = false;
       const error = err instanceof Error ? err : new Error(String(err));
+      alphaConsole.reportPhysicsError('runtime', error, 'Alpha runtime frame error');
       if (options.onError) {
         options.onError(error);
-      } else {
-        console.error('[Alpha Runtime] Simulation frame error:', error);
       }
     }
   };
@@ -543,8 +584,13 @@ export function mountAlpha(
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => {
-      if (!destroyed && !playing) {
-        renderFrame();
+      if (!destroyed) {
+        if (fillContainer) {
+          measureContainerSize();
+        }
+        if (!playing || fillContainer) {
+          renderFrame();
+        }
       }
     });
     resizeObserver.observe(canvas);
@@ -633,14 +679,14 @@ export function mountAlpha(
     getTimeScale: () => currentWorld.timeScale,
     setTool: (tool: AlphaTool) => {
       if (destroyed) return;
-      activeTool = tool;
+      activeTool = allowSpawning ? tool : 'drag';
       if (canvas.style) {
-        canvas.style.cursor = tool === 'drag' ? 'grab' : 'crosshair';
+        canvas.style.cursor = activeTool === 'drag' ? 'grab' : 'crosshair';
       }
     },
     getTool: () => activeTool,
     spawnAt: (tool, point) => {
-      if (destroyed) return null;
+      if (destroyed || !allowSpawning) return null;
       const result = spawnToolObject(currentWorld, tool, point);
       emitMetrics();
       return result;
@@ -660,18 +706,23 @@ export function mountAlpha(
       clearAllInput();
       stopAllAudio();
       currentWorld = nextWorld;
+      ensureWorldCompatibility(currentWorld);
       currentGame = nextGame;
-      if (sceneOptions?.width !== undefined || !hasExplicitWidth) {
-        logicalWidth = sanitizeDimension(
-          sceneOptions?.width ?? nextWorld.windows[0]?.width,
-          logicalWidth
-        );
-      }
-      if (sceneOptions?.height !== undefined || !hasExplicitHeight) {
-        logicalHeight = sanitizeDimension(
-          sceneOptions?.height ?? nextWorld.windows[0]?.height,
-          logicalHeight
-        );
+      if (fillContainer) {
+        measureContainerSize();
+      } else {
+        if (sceneOptions?.width !== undefined || !hasExplicitWidth) {
+          logicalWidth = sanitizeDimension(
+            sceneOptions?.width ?? nextWorld.windows[0]?.width,
+            logicalWidth
+          );
+        }
+        if (sceneOptions?.height !== undefined || !hasExplicitHeight) {
+          logicalHeight = sanitizeDimension(
+            sceneOptions?.height ?? nextWorld.windows[0]?.height,
+            logicalHeight
+          );
+        }
       }
       if (sceneOptions?.autoPlay !== undefined) {
         playing = sceneOptions.autoPlay;

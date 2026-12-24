@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { buildAlphaLibraryPackage } from '@/lib/export/alphaLibraryExporter';
 import {
   buildStandaloneAlphaLibrary,
   ENGINE_VERSION,
@@ -15,6 +16,7 @@ export const runtime = 'nodejs';
 export async function GET() {
   try {
     const library = buildStandaloneAlphaLibrary(process.cwd());
+    const alphaCore = buildAlphaLibraryPackage(process.cwd(), 'core');
     return NextResponse.json({
       ok: true,
       version: ENGINE_VERSION,
@@ -22,7 +24,9 @@ export async function GET() {
       engineModules: library.engineFileCount,
       inkModules: library.inkFileCount,
       box2dExports: library.box2dExportCount,
-      exportedSymbolsCount: library.indexExportNames.length,
+      exportedSymbolsCount: alphaCore.stats.exportedSymbolsCount,
+      libraryArchiveName: 'Alpha.zip',
+      libraryRootFolder: 'Alpha/',
       hasPresets: true,
     });
   } catch (err) {

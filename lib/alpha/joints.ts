@@ -62,6 +62,8 @@ export class Joint {
   maxForce: number;
   maxTorque: number;
   correctionFactor: number;
+  /** Optional joint rigidness in [0, 1] (0 = compliant, 1 = rigid) */
+  rigidness: number;
 
   // Solver accumulated impulse & warm-starting state
   private accAnchorImpX: number = 0;
@@ -132,7 +134,47 @@ export class Joint {
     this.angularOffset = config.angularOffset ?? (this.bodyB ? this.bodyB.angle - this.bodyA.angle : 0);
     this.maxForce = config.maxForce ?? 25000;
     this.maxTorque = config.maxTorque ?? 25000;
-    this.correctionFactor = clamp(config.correctionFactor ?? 0.3, 0, 1);
+    this.rigidness = clamp(
+      config.rigidness !== undefined && Number.isFinite(config.rigidness) ? config.rigidness : 1,
+      0,
+      1
+    );
+    this.correctionFactor = clamp(
+      config.correctionFactor ?? (config.rigidness !== undefined ? 0.08 + this.rigidness * 0.32 : 0.3),
+      0,
+      1
+    );
+    if (config.rigidness !== undefined && this.type === 'spring') {
+      this.stiffness = 40 + this.rigidness * this.rigidness * 1600;
+      this.damping = 2 + this.rigidness * 18;
+    }
+  }
+
+  /** Current linear anchor impulse magnitude from the last solved substep (for breakable joint evaluation). */
+  getLastImpulseMagnitude(): number {
+    return Math.hypot(this.accAnchorImpX, this.accAnchorImpY) + Math.abs(this.accDistImp) + Math.abs(this.accPerpImp);
+  }
+
+  /** Current rotational/motor impulse magnitude from the last solved substep. */
+  getLastTorqueImpulse(): number {
+    return Math.abs(this.accWeldImp) + Math.abs(this.accMotorImp) + Math.abs(this.accLimitImp);
+  }
+
+  /** Current positional stretch error between world anchors (px). */
+  getStretchError(): number {
+    const { anchorA, anchorB } = this.getWorldAnchors();
+    const dist = Math.hypot(anchorB.x - anchorA.x, anchorB.y - anchorA.y);
+    return Math.abs(dist - this.length);
+  }
+
+  setRigidness(value: number): this {
+    this.rigidness = clamp(Number.isFinite(value) ? value : 1, 0, 1);
+    this.correctionFactor = 0.08 + this.rigidness * 0.32;
+    if (this.type === 'spring') {
+      this.stiffness = 40 + this.rigidness * this.rigidness * 1600;
+      this.damping = 2 + this.rigidness * 18;
+    }
+    return this;
   }
 
   setMotorSpeed(speed: number): void {

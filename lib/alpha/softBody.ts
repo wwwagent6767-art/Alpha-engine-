@@ -1,6 +1,6 @@
 import { AABB, Vec2, clamp, computeSignedArea } from './math';
 import type { RigidBody } from './rigidBody';
-import type { SoftBodyConfig, SoftBodyMode } from './types';
+import type { SoftBodyConfig, SoftBodyMode, SpriteConfig } from './types';
 
 let nextSoftCounter = 1;
 
@@ -13,6 +13,8 @@ export interface SoftNode {
   invMass: number;
   radius: number;
   pinned: boolean;
+  /** Optional normalized texture UV coordinate in [0, 1] for sprite deformation */
+  uv?: { u: number; v: number };
 }
 
 export interface SoftSpring {
@@ -49,12 +51,17 @@ export class SoftBody {
   /** Live computed internal pressure (after Boyle's law compression) */
   internalPressure: number = 0;
 
+  /** Normalized rigidness in [0, 1] (0 = flexible/squishy, 1 = stiff/rigid) */
+  rigidness: number;
   stiffness: number;
   damping: number;
   restitution: number;
   friction: number;
   color: string;
   strokeColor: string;
+  sprite: SpriteConfig | null = null;
+  /** Triangle index triplets [a,b,c] for UV-mapped softbody sprite rendering */
+  meshTriangles: Array<[number, number, number]> = [];
   windowId?: string;
   userData: Record<string, unknown>;
   aabb: AABB = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
@@ -65,15 +72,34 @@ export class SoftBody {
     this.id = config.id ?? `sb_${nextSoftCounter++}`;
     this.label = config.label ?? `${config.mode}-${this.id}`;
     this.mode = config.mode;
+    const baseStiffness = config.stiffness ?? 420;
+    const inferredRigidness = clamp((baseStiffness - 60) / 1800, 0, 1);
+    this.rigidness =
+      config.rigidness !== undefined && Number.isFinite(config.rigidness)
+        ? clamp(config.rigidness, 0, 1)
+        : inferredRigidness;
+    const mapped = SoftBody.rigidnessToParams(this.rigidness);
     this.pressure = config.pressure ?? 180;
-    this.stiffness = config.stiffness ?? 420;
-    this.damping = config.damping ?? 6.5;
+    this.stiffness =
+      config.stiffness !== undefined
+        ? clamp(config.stiffness, 10, 20000)
+        : mapped.stiffness;
+    this.damping =
+      config.damping !== undefined
+        ? clamp(config.damping, 0.1, 200)
+        : mapped.damping;
     this.restitution = config.restitution ?? 0.35;
     this.friction = config.friction ?? 0.3;
     this.color = config.color ?? '#F59E0B';
     this.strokeColor = config.strokeColor ?? '#FDE68A';
     this.windowId = config.windowId;
     this.userData = config.userData ? { ...config.userData } : {};
+    if (config.sprite) {
+      this.sprite =
+        typeof config.sprite === 'string'
+          ? { src: config.sprite, fit: 'stretch', hideShape: false }
+          : { fit: 'stretch', hideShape: false, ...config.sprite };
+    }
 
     if (config.mode === 'blob') {
       this.buildBlob(config);
@@ -84,6 +110,67 @@ export class SoftBody {
     }
 
     this.updateAABB();
+  }
+
+  /**
+   * Converts normalized rigidness in [0, 1] into numerically stable spring stiffness,
+   * damping, strain limit factor, and PBD solver iterations.
+   */
+  static rigidnessToParams(rigidness: number): {
+    stiffness: number;
+    damping: number;
+    pbdIterations: number;
+    strainSlack: number;
+    pressureScale: number;
+  } {
+    const r = clamp(Number.isFinite(rigidness) ? rigidness : 0.5, 0, 1);
+    // Exponential curve gives fine control at low flexibility and firm stability near 1.0
+    const curve = r * r;
+    const stiffness = 60 + curve * 2400; // 60 .. 2460
+    const damping = 2.5 + r * 14.5; // 2.5 .. 17
+    const pbdIterations = Math.round(1 + r * 5); // 1 .. 6
+    const strainSlack = 2.8 - r * 1.45; // 2.8 (very stretchy) .. 1.35 (tight)
+    const pressureScale = 0.75 + r * 0.9; // 0.75 .. 1.65
+    return { stiffness, damping, pbdIterations, strainSlack, pressureScale };
+  }
+
+  /**
+   * Adjusts softbody rigidness in [0, 1] live without altering node masses or tear thresholds.
+   */
+  setRigidness(value: number): this {
+    const r = clamp(Number.isFinite(value) ? value : this.rigidness, 0, 1);
+    this.rigidness = r;
+    const mapped = SoftBody.rigidnessToParams(r);
+    this.stiffness = mapped.stiffness;
+    this.damping = mapped.damping;
+    for (const s of this.springs) {
+      if (s.kind === 'structural') {
+        s.stiffness = this.mode === 'rope' ? mapped.stiffness * 1.35 : mapped.stiffness;
+        s.damping = mapped.damping;
+      } else if (s.kind === 'shear') {
+        s.stiffness = mapped.stiffness * 0.72;
+        s.damping = mapped.damping;
+      } else if (s.kind === 'bend') {
+        s.stiffness = mapped.stiffness * (this.mode === 'blob' ? 0.5 : 0.28);
+        s.damping = mapped.damping * 0.8;
+      } else {
+        s.stiffness = mapped.stiffness * 0.16;
+        s.damping = mapped.damping * 0.65;
+      }
+    }
+    return this;
+  }
+
+  setSprite(srcOrConfig: string | SpriteConfig | null): this {
+    if (!srcOrConfig) {
+      this.sprite = null;
+      return this;
+    }
+    this.sprite =
+      typeof srcOrConfig === 'string'
+        ? { src: srcOrConfig, fit: 'stretch', hideShape: false }
+        : { fit: 'stretch', hideShape: false, ...srcOrConfig };
+    return this;
   }
 
   private addNode(x: number, y: number, mass: number, radius: number, pinned: boolean): number {
@@ -202,6 +289,21 @@ export class SoftBody {
           nodeRadius,
           pinnedSet.has(idx)
         );
+        this.nodes[idx].uv = {
+          u: cols > 1 ? c / (cols - 1) : 0,
+          v: rows > 1 ? r / (rows - 1) : 0,
+        };
+      }
+    }
+
+    for (let r = 0; r < rows - 1; r++) {
+      for (let c = 0; c < cols - 1; c++) {
+        const tl = r * cols + c;
+        const tr = tl + 1;
+        const bl = tl + cols;
+        const br = bl + 1;
+        this.meshTriangles.push([tl, tr, br]);
+        this.meshTriangles.push([tl, br, bl]);
       }
     }
 
@@ -432,8 +534,11 @@ export class SoftBody {
       n.force.set(0, 0);
     }
 
-    // Bounded PBD strain-limiting pass prevents catastrophic stretching or inversion under heavy loads
-    for (let iter = 0; iter < 2; iter++) {
+    // Bounded PBD strain-limiting pass driven by rigidness (more iterations & tighter stretch at high rigidness)
+    const rParams = SoftBody.rigidnessToParams(this.rigidness);
+    const pbdIters = rParams.pbdIterations;
+    const pbdStiff = 0.35 + this.rigidness * 0.55;
+    for (let iter = 0; iter < pbdIters; iter++) {
       for (const s of this.springs) {
         if (s.broken || (s.kind !== 'structural' && s.kind !== 'shear')) continue;
         const na = this.nodes[s.a];
@@ -447,15 +552,20 @@ export class SoftBody {
         const dist = Math.hypot(dx, dy);
         if (dist < 1e-6) continue;
 
-        const maxStretchRatio = s.tearThreshold > 0 ? Math.max(2.1, s.tearThreshold * 1.05) : 2.1;
-        const minLen = s.restLength * 0.28;
+        const maxStretchRatio =
+          s.tearThreshold > 0 ? Math.max(rParams.strainSlack, s.tearThreshold * 1.05) : rParams.strainSlack;
+        const minLen = s.restLength * (0.28 + this.rigidness * 0.42);
         const maxLen = s.restLength * maxStretchRatio;
         let targetDist = dist;
         if (dist > maxLen) targetDist = maxLen;
         else if (dist < minLen) targetDist = minLen;
-        else continue;
+        else if (this.rigidness > 0.65 && s.kind === 'structural') {
+          // Mild rigidness hold keeps high-rigidness meshes crisp even under gravity
+          targetDist = s.restLength;
+        } else continue;
 
-        const diff = (dist - targetDist) * 0.65;
+        const diff = (dist - targetDist) * (s.kind === 'structural' && dist <= maxLen && dist >= minLen ? (this.rigidness - 0.65) * 0.85 : pbdStiff);
+        if (Math.abs(diff) < 1e-4) continue;
         const nx = dx / dist;
         const ny = dy / dist;
         const corrX = nx * (diff / wSum);
@@ -464,14 +574,14 @@ export class SoftBody {
         if (!na.pinned) {
           na.position.x = clamp(na.position.x + corrX * na.invMass, -50000, 50000);
           na.position.y = clamp(na.position.y + corrY * na.invMass, -50000, 50000);
-          na.velocity.x += corrX * na.invMass * 0.25 / Math.max(dt, 1e-4);
-          na.velocity.y += corrY * na.invMass * 0.25 / Math.max(dt, 1e-4);
+          na.velocity.x += corrX * na.invMass * 0.2 / Math.max(dt, 1e-4);
+          na.velocity.y += corrY * na.invMass * 0.2 / Math.max(dt, 1e-4);
         }
         if (!nb.pinned) {
           nb.position.x = clamp(nb.position.x - corrX * nb.invMass, -50000, 50000);
           nb.position.y = clamp(nb.position.y - corrY * nb.invMass, -50000, 50000);
-          nb.velocity.x -= corrX * nb.invMass * 0.25 / Math.max(dt, 1e-4);
-          nb.velocity.y -= corrY * nb.invMass * 0.25 / Math.max(dt, 1e-4);
+          nb.velocity.x -= corrX * nb.invMass * 0.2 / Math.max(dt, 1e-4);
+          nb.velocity.y -= corrY * nb.invMass * 0.2 / Math.max(dt, 1e-4);
         }
       }
     }

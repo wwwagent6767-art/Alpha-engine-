@@ -186,6 +186,11 @@ export class ZipArchiveBuilder {
 export interface StandaloneExportResult {
   ok: boolean;
   mode: 'project' | 'library' | 'workspace';
+  libraryVariant?: 'core' | 'full';
+  excludedModules?: string[];
+  includedIntegrations?: string[];
+  uncompressedBytes?: number;
+  zipByteSize?: number;
   writtenToDirectory?: string;
   archiveName: string;
   warning: string;
@@ -214,6 +219,7 @@ export interface StandaloneExportResult {
 
 export interface StandaloneExportParams {
   mode: 'project' | 'library' | 'workspace';
+  libraryVariant?: 'core' | 'full';
   projectName: string;
   entryPath?: string;
   entryCode?: string;
@@ -311,6 +317,7 @@ export class FileExporter {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         mode: params.mode,
+        libraryVariant: params.libraryVariant,
         projectName: params.projectName,
         entryPath: params.entryPath,
         entryCode: params.entryCode,
@@ -328,6 +335,10 @@ export class FileExporter {
       error?: string;
       failedStage?: string;
       diagnostics?: Array<{ file: string; line: number; column: number; code: number; message: string }>;
+      libraryVariant?: 'core' | 'full';
+      excludedModules?: string[];
+      includedIntegrations?: string[];
+      uncompressedBytes?: number;
       projectName?: string;
       entryPath?: string;
       engineVersion?: string;
@@ -355,7 +366,10 @@ export class FileExporter {
       throw new Error(prefix + (data.error || `Export failed (HTTP ${res.status}).`) + diagText);
     }
 
-    const rootFolder = assertSafeRelativeExportPath(data.projectName || params.projectName || 'alpha-project');
+    const rootFolder =
+      params.mode === 'library'
+        ? 'Alpha'
+        : assertSafeRelativeExportPath(data.projectName || params.projectName || 'alpha-project');
     const engineVersion = data.engineVersion ?? '1.1.0';
     const engineFingerprint = data.engineFingerprint ?? '';
     const engineFilesIncluded = data.engineFilesIncluded !== false;
@@ -557,7 +571,7 @@ export class FileExporter {
       };
     }
 
-    // `project` (full standalone self-contained) or `library` (alpha-engine only)
+    // `project` (full standalone self-contained) or `library` (`Alpha/` standalone library ZIP)
     for (const [relPath, textContent] of Object.entries(data.files)) {
       zip.addTextFile(`${rootFolder}/${assertSafeRelativeExportPath(relPath)}`, textContent);
     }
@@ -570,13 +584,19 @@ export class FileExporter {
       }
     }
 
+    const zipBlob = zip.generateZipBlob();
     const archiveName =
-      params.mode === 'library' ? 'alpha-engine-library.zip' : `${rootFolder}-standalone.zip`;
-    FileExporter.downloadBlob(zip.generateZipBlob(), archiveName);
+      params.mode === 'library' ? 'Alpha.zip' : `${rootFolder}-standalone.zip`;
+    FileExporter.downloadBlob(zipBlob, archiveName);
 
     return {
       ok: true,
       mode: params.mode,
+      libraryVariant: data.libraryVariant,
+      excludedModules: data.excludedModules,
+      includedIntegrations: data.includedIntegrations,
+      uncompressedBytes: data.uncompressedBytes,
+      zipByteSize: zipBlob.size,
       archiveName,
       warning: data.warning ?? '',
       engineVersion,

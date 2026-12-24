@@ -2,7 +2,7 @@
 
 import React, { useState } from 'react';
 import { Trash2, Plus, Flame } from 'lucide-react';
-import { WindowWallMode, World } from '@/lib/alpha';
+import { WindowWallMode, World, parseSizePercent } from '@/lib/alpha';
 
 interface ObjectsPanelProps {
   world: World;
@@ -179,7 +179,7 @@ export default function ObjectsPanel({ world, onWorldMutated }: ObjectsPanelProp
               <div className="flex items-center justify-between gap-2">
                 <div className="font-mono tabular-nums text-[11px] text-slate-400 truncate">
                   ({Math.round(win.x)}, {Math.round(win.y)}) · {Math.round(win.width)}×
-                  {Math.round(win.height)} · e={win.wallRestitution.toFixed(2)}
+                  {Math.round(win.height)} · {win.size ?? '100%'} · e={win.wallRestitution.toFixed(2)}
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <label className="inline-flex items-center gap-1 text-[10px] text-slate-400" title="Window background color">
@@ -218,6 +218,59 @@ export default function ObjectsPanel({ world, onWorldMutated }: ObjectsPanelProp
                     />
                   </label>
                 </div>
+              </div>
+              <div className="grid grid-cols-3 gap-2 pt-1.5 border-t border-slate-800/70">
+                <label className="flex flex-col gap-0.5 text-[10px] text-slate-400">
+                  <span>Physics Width</span>
+                  <input
+                    type="number"
+                    min={80}
+                    max={8000}
+                    step={20}
+                    value={Math.round(win.width)}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (Number.isFinite(val)) {
+                        world.setWindowProperties(win.id, { width: val });
+                        bump();
+                      }
+                    }}
+                    className="w-full rounded bg-slate-950 border border-slate-700 px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
+                  />
+                </label>
+                <label className="flex flex-col gap-0.5 text-[10px] text-slate-400">
+                  <span>Physics Height</span>
+                  <input
+                    type="number"
+                    min={80}
+                    max={8000}
+                    step={20}
+                    value={Math.round(win.height)}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (Number.isFinite(val)) {
+                        world.setWindowProperties(win.id, { height: val });
+                        bump();
+                      }
+                    }}
+                    className="w-full rounded bg-slate-950 border border-slate-700 px-1.5 py-0.5 font-mono text-[11px] text-slate-200"
+                  />
+                </label>
+                <label className="flex flex-col gap-0.5 text-[10px] text-sky-300">
+                  <span>Output Size ({win.size ?? '100%'})</span>
+                  <input
+                    type="range"
+                    min={10}
+                    max={100}
+                    step={5}
+                    value={typeof win.sizePercent === 'number' ? win.sizePercent : parseSizePercent(win.size, 100)}
+                    onChange={(e) => {
+                      world.setWindowProperties(win.id, { size: `${e.target.value}%` });
+                      bump();
+                    }}
+                    className="w-full accent-sky-400 cursor-pointer my-1"
+                  />
+                </label>
               </div>
             </div>
           ))}
@@ -383,6 +436,27 @@ export default function ObjectsPanel({ world, onWorldMutated }: ObjectsPanelProp
                     className="w-full accent-sky-500 cursor-pointer"
                   />
                 </div>
+
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-slate-400">Rigidness (0→1)</span>
+                    <span className="font-mono tabular-nums text-cyan-300">
+                      {(sb.rigidness ?? 0.5).toFixed(2)}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={sb.rigidness ?? 0.5}
+                    onChange={(e) => {
+                      sb.setRigidness(parseFloat(e.target.value));
+                      bump();
+                    }}
+                    className="w-full accent-cyan-500 cursor-pointer"
+                  />
+                </div>
               </div>
             ))}
           </div>
@@ -412,15 +486,17 @@ export default function ObjectsPanel({ world, onWorldMutated }: ObjectsPanelProp
         ) : (
           <div className="divide-y divide-slate-800/80 border border-slate-800 rounded-md bg-slate-900/40 max-h-60 overflow-y-auto">
             {world.rigidBodies.map((rb) => (
-              <div key={rb.id} className="p-2.5 flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="font-medium text-slate-200 truncate">{rb.label}</div>
-                  <div className="font-mono tabular-nums text-[11px] text-slate-400">
-                    {rb.isStatic ? 'Static' : `m=${rb.mass.toFixed(1)}kg`} · e=
-                    {rb.restitution.toFixed(2)} · μ={rb.friction.toFixed(2)}
+              <div key={rb.id} className="p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-200 truncate">{rb.label}</div>
+                    <div className="font-mono tabular-nums text-[11px] text-slate-400">
+                      {rb.isStatic ? 'Static' : `m=${rb.mass.toFixed(1)}kg`} · e=
+                      {rb.restitution.toFixed(2)} · μ={rb.friction.toFixed(2)} · r=
+                      {(rb.rigidness ?? 1).toFixed(2)}
+                    </div>
                   </div>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                   <input
                     type="color"
                     value={toHex(rb.color, '#38BDF8')}
@@ -452,7 +528,25 @@ export default function ObjectsPanel({ world, onWorldMutated }: ObjectsPanelProp
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
+                  </div>
                 </div>
+                {!rb.isStatic && (
+                  <label className="flex items-center gap-2 text-[10px] text-slate-400">
+                    <span>Rigidness</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={rb.rigidness ?? 1}
+                      onChange={(e) => {
+                        rb.setRigidness(parseFloat(e.target.value));
+                        bump();
+                      }}
+                      className="flex-1 accent-cyan-500 cursor-pointer"
+                    />
+                  </label>
+                )}
               </div>
             ))}
           </div>

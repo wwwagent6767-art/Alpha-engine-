@@ -3,7 +3,7 @@ import { getImageSync } from './media';
 import { IVec2, Vec2 } from './math';
 import type { RigidBody } from './rigidBody';
 import type { BackgroundImageConfig, DebugRenderOptions, SpriteConfig } from './types';
-import type { World } from './world';
+import { type World, getSafePhysicsBounds } from './world';
 
 export const DEFAULT_DEBUG_OPTIONS: DebugRenderOptions = {
   showVelocities: false,
@@ -14,11 +14,54 @@ export const DEFAULT_DEBUG_OPTIONS: DebugRenderOptions = {
   showSoftStrain: true,
   showTelemetryOverlay: true,
   showRigs: true,
+  showFluidDebug: false,
+  showDestructionDebug: false,
 };
 
 export interface PointerDragVisual {
   anchorWorld: Vec2;
   targetWorld: Vec2;
+}
+
+export interface WorldViewportTransform {
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  physicsX: number;
+  physicsY: number;
+  physicsWidth: number;
+  physicsHeight: number;
+}
+
+/**
+ * Computes the uniform scale & centered translation that fits a physics collision arena
+ * (`width` x `height`) inside the rendered output window (`viewportWidth` x `viewportHeight`).
+ */
+export function computeViewportTransform(
+  viewportWidth: number,
+  viewportHeight: number,
+  physicsBounds: { x: number; y: number; width: number; height: number }
+): WorldViewportTransform {
+  const safeViewW = Math.max(1, Number.isFinite(viewportWidth) ? viewportWidth : 900);
+  const safeViewH = Math.max(1, Number.isFinite(viewportHeight) ? viewportHeight : 540);
+  const px = Number.isFinite(physicsBounds.x) ? physicsBounds.x : 0;
+  const py = Number.isFinite(physicsBounds.y) ? physicsBounds.y : 0;
+  const pw = Math.max(80, Number.isFinite(physicsBounds.width) ? physicsBounds.width : 900);
+  const ph = Math.max(80, Number.isFinite(physicsBounds.height) ? physicsBounds.height : 540);
+
+  const scale = Math.min(safeViewW / pw, safeViewH / ph);
+  const offsetX = (safeViewW - pw * scale) * 0.5 - px * scale;
+  const offsetY = (safeViewH - ph * scale) * 0.5 - py * scale;
+
+  return {
+    scale,
+    offsetX,
+    offsetY,
+    physicsX: px,
+    physicsY: py,
+    physicsWidth: pw,
+    physicsHeight: ph,
+  };
 }
 
 export class CanvasRenderer2D {
@@ -37,46 +80,60 @@ export class CanvasRenderer2D {
     const alpha = Number.isFinite(interpolationAlpha) ? Math.max(0, Math.min(1, interpolationAlpha)) : 1;
     const useInterp = alpha < 0.9999;
     ctx.save();
-    // Clear canvas with user-configured world background color
+    // Clear entire output window with developer-configured world background color
     const bgColor = world.backgroundColor || '#0B111E';
     const isLightBg = this.isLightColor(bgColor);
     ctx.fillStyle = bgColor;
     ctx.fillRect(0, 0, viewportWidth, viewportHeight);
 
-    // 0b. Optional World Background Image (from Asset Explorer or URL)
+    // 0b. Optional World Background Image (covers entire output window)
     if (world.backgroundImage) {
       this.drawBackgroundImage(ctx, world.backgroundImage, viewportWidth, viewportHeight);
     }
 
+    // Fit physics collision arena (width x height) into the rendered output window
+    const bounds = getSafePhysicsBounds(world);
+    const xform = computeViewportTransform(viewportWidth, viewportHeight, bounds);
+    ctx.translate(xform.offsetX, xform.offsetY);
+    ctx.scale(xform.scale, xform.scale);
+
     // 1. Coordinate Grid
     if (debug.showGrid) {
-      this.drawGrid(ctx, viewportWidth, viewportHeight, isLightBg);
+      const minGridX = Math.floor(-xform.offsetX / Math.max(1e-6, xform.scale) / 40) * 40;
+      const minGridY = Math.floor(-xform.offsetY / Math.max(1e-6, xform.scale) / 40) * 40;
+      const maxGridX = Math.ceil((viewportWidth - xform.offsetX) / Math.max(1e-6, xform.scale));
+      const maxGridY = Math.ceil((viewportHeight - xform.offsetY) / Math.max(1e-6, xform.scale));
+      this.drawGrid(ctx, minGridX, minGridY, maxGridX, maxGridY, isLightBg);
     }
 
-    // 2. AlphaWindows (physics chambers)
+    // 2. AlphaWindows (physics chambers / collision area boundaries)
     for (const win of world.windows) {
       ctx.save();
       ctx.fillStyle = win.background;
       ctx.fillRect(win.x, win.y, win.width, win.height);
 
-      ctx.strokeStyle = win.borderColor;
-      ctx.lineWidth = win.wallThickness;
-      if (win.wallMode === 'wrap') {
-        ctx.setLineDash([8, 6]);
-      } else if (win.wallMode === 'open') {
-        ctx.setLineDash([3, 6]);
+      if (win.borderColor && win.borderColor !== 'transparent') {
+        ctx.strokeStyle = win.borderColor;
+        ctx.lineWidth = win.wallThickness;
+        if (win.wallMode === 'wrap') {
+          ctx.setLineDash([8, 6]);
+        } else if (win.wallMode === 'open') {
+          ctx.setLineDash([3, 6]);
+        }
+        ctx.strokeRect(win.x, win.y, win.width, win.height);
+        ctx.setLineDash([]);
       }
-      ctx.strokeRect(win.x, win.y, win.width, win.height);
-      ctx.setLineDash([]);
 
-      // Window header label
-      ctx.fillStyle = isLightBg ? 'rgba(15, 23, 42, 0.72)' : 'rgba(148, 163, 184, 0.72)';
-      ctx.font = '500 11px "JetBrains Mono", monospace';
-      ctx.fillText(
-        `${win.title} · ${win.wallMode.toUpperCase()} (${Math.round(win.width)}×${Math.round(win.height)})`,
-        win.x + 10,
-        win.y + 18
-      );
+      // Window header telemetry label (shown in playground/debug mode, hidden in clean fullscreen standalone)
+      if (debug.showTelemetryOverlay) {
+        ctx.fillStyle = isLightBg ? 'rgba(15, 23, 42, 0.72)' : 'rgba(148, 163, 184, 0.72)';
+        ctx.font = '500 11px "JetBrains Mono", monospace';
+        ctx.fillText(
+          `${win.title} · ${win.wallMode.toUpperCase()} (${Math.round(win.width)}×${Math.round(win.height)} · ${win.size})`,
+          win.x + 10,
+          win.y + 18
+        );
+      }
       ctx.restore();
     }
 
@@ -453,6 +510,16 @@ export class CanvasRenderer2D {
       ctx.fill();
     }
 
+    // 8b. SPH Fluid Simulation rendering & debug visualization
+    if (world.fluid) {
+      this.drawFluid(ctx, world, debug);
+    }
+
+    // 8c. Destructible World health & fracture debug bars
+    if (debug.showDestructionDebug && world.destruction) {
+      this.drawDestructionDebug(ctx, world);
+    }
+
     // 9. Contact Manifolds & Normals (Debug)
     if (debug.showContacts) {
       for (const m of world.activeManifolds) {
@@ -557,40 +624,195 @@ export class CanvasRenderer2D {
       }
     }
 
-    // Springs
-    for (const s of soft.springs) {
-      if (s.broken) continue;
-      if (soft.mode === 'blob' && s.kind === 'cross' && !debug.showSoftStrain) continue;
-      const na = soft.nodes[s.a];
-      const nb = soft.nodes[s.b];
-      if (!na || !nb) continue;
-      ctx.beginPath();
-      ctx.moveTo(na.position.x, na.position.y);
-      ctx.lineTo(nb.position.x, nb.position.y);
-
-      if (debug.showSoftStrain) {
-        const strain = Math.min(1, Math.abs(s.lastStrain) * 4);
-        ctx.strokeStyle =
-          s.kind === 'cross'
-            ? 'rgba(253, 230, 138, 0.22)'
-            : strain > 0.35
-            ? `rgba(251, 113, 133, ${0.4 + strain * 0.5})`
-            : this.withAlpha(soft.strokeColor, 0.65);
-      } else {
-        ctx.strokeStyle = this.withAlpha(soft.strokeColor, 0.65);
+    // Optional UV-mapped sprite texture deformed across softbody mesh triangles
+    if (soft.sprite && soft.meshTriangles && soft.meshTriangles.length > 0) {
+      const img = getImageSync(soft.sprite.src);
+      if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+        this.drawTexturedSoftMesh(ctx, soft, img, soft.sprite.opacity ?? 1);
       }
-      ctx.lineWidth = s.kind === 'structural' ? 1.6 : 0.9;
-      ctx.stroke();
     }
 
-    // Nodes
-    for (const n of soft.nodes) {
+    // Springs
+    const hideMeshOverlay = Boolean(soft.sprite) && !debug.showSoftStrain && !debug.showAABBs;
+    if (!hideMeshOverlay) {
+      for (const s of soft.springs) {
+        if (s.broken) continue;
+        if (soft.mode === 'blob' && s.kind === 'cross' && !debug.showSoftStrain) continue;
+        const na = soft.nodes[s.a];
+        const nb = soft.nodes[s.b];
+        if (!na || !nb) continue;
+        ctx.beginPath();
+        ctx.moveTo(na.position.x, na.position.y);
+        ctx.lineTo(nb.position.x, nb.position.y);
+
+        if (debug.showSoftStrain) {
+          const strain = Math.min(1, Math.abs(s.lastStrain) * 4);
+          ctx.strokeStyle =
+            s.kind === 'cross'
+              ? 'rgba(253, 230, 138, 0.22)'
+              : strain > 0.35
+              ? `rgba(251, 113, 133, ${0.4 + strain * 0.5})`
+              : this.withAlpha(soft.strokeColor, 0.65);
+        } else {
+          ctx.strokeStyle = this.withAlpha(soft.strokeColor, 0.65);
+        }
+        ctx.lineWidth = s.kind === 'structural' ? 1.6 : 0.9;
+        ctx.stroke();
+      }
+
+      // Nodes
+      for (const n of soft.nodes) {
+        ctx.beginPath();
+        ctx.arc(n.position.x, n.position.y, n.pinned ? n.radius * 1.15 : n.radius * 0.62, 0, Math.PI * 2);
+        ctx.fillStyle = n.pinned ? '#F43F5E' : soft.strokeColor;
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
+  }
+
+  private drawTexturedSoftMesh(
+    ctx: CanvasRenderingContext2D,
+    soft: World['softBodies'][number],
+    img: HTMLImageElement,
+    opacity: number
+  ): void {
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, opacity));
+
+    for (const [ia, ib, ic] of soft.meshTriangles) {
+      const a = soft.nodes[ia];
+      const b = soft.nodes[ib];
+      const c = soft.nodes[ic];
+      if (!a || !b || !c || !a.uv || !b.uv || !c.uv) continue;
+
+      const x0 = a.position.x;
+      const y0 = a.position.y;
+      const x1 = b.position.x;
+      const y1 = b.position.y;
+      const x2 = c.position.x;
+      const y2 = c.position.y;
+
+      const u0 = a.uv.u * w;
+      const v0 = a.uv.v * h;
+      const u1 = b.uv.u * w;
+      const v1 = b.uv.v * h;
+      const u2 = c.uv.u * w;
+      const v2 = c.uv.v * h;
+
+      const denom = u0 * (v1 - v2) + u1 * (v2 - v0) + u2 * (v0 - v1);
+      if (Math.abs(denom) < 1e-4) continue;
+
+      ctx.save();
       ctx.beginPath();
-      ctx.arc(n.position.x, n.position.y, n.pinned ? n.radius * 1.15 : n.radius * 0.62, 0, Math.PI * 2);
-      ctx.fillStyle = n.pinned ? '#F43F5E' : soft.strokeColor;
-      ctx.fill();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.closePath();
+      ctx.clip();
+
+      const m11 = (x0 * (v1 - v2) + x1 * (v2 - v0) + x2 * (v0 - v1)) / denom;
+      const m12 = (y0 * (v1 - v2) + y1 * (v2 - v0) + y2 * (v0 - v1)) / denom;
+      const m21 = (x0 * (u2 - u1) + x1 * (u0 - u2) + x2 * (u1 - u0)) / denom;
+      const m22 = (y0 * (u2 - u1) + y1 * (u0 - u2) + y2 * (u1 - u0)) / denom;
+      const dx =
+        (x0 * (u1 * v2 - u2 * v1) + x1 * (u2 * v0 - u0 * v2) + x2 * (u0 * v1 - u1 * v0)) / denom;
+      const dy =
+        (y0 * (u1 * v2 - u2 * v1) + y1 * (u2 * v0 - u0 * v2) + y2 * (u0 * v1 - u1 * v0)) / denom;
+
+      ctx.transform(m11, m12, m21, m22, dx, dy);
+      ctx.drawImage(img, 0, 0);
+      ctx.restore();
     }
 
+    ctx.restore();
+  }
+
+  private drawFluid(ctx: CanvasRenderingContext2D, world: World, debug: DebugRenderOptions): void {
+    const fluid = world.fluid;
+    if (!fluid) return;
+
+    // Fluid containers
+    for (const c of fluid.containers) {
+      ctx.save();
+      ctx.strokeStyle = this.withAlpha(c.color, 0.72);
+      ctx.lineWidth = 2;
+      ctx.strokeRect(c.x, c.y, c.width, c.height);
+      if (debug.showFluidDebug) {
+        ctx.fillStyle = this.withAlpha(c.color, 0.06);
+        ctx.fillRect(c.x, c.y, c.width, c.height);
+      }
+      ctx.restore();
+    }
+
+    // Fluid emitters
+    for (const em of fluid.emitters) {
+      ctx.save();
+      ctx.fillStyle = em.enabled ? em.color : '#64748B';
+      ctx.beginPath();
+      ctx.arc(em.x, em.y, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#E0F2FE';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      if (debug.showFluidDebug) {
+        this.drawArrow(
+          ctx,
+          { x: em.x, y: em.y },
+          { x: em.x + em.dirX * 26, y: em.y + em.dirY * 26 },
+          em.color
+        );
+      }
+      ctx.restore();
+    }
+
+    // SPH fluid particles
+    const rest = Math.max(0.05, fluid.restDensity);
+    for (let i = 0; i < fluid.particles.length; i++) {
+      const p = fluid.particles[i];
+      if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+
+      if (debug.showFluidDebug) {
+        const ratio = Math.max(0, Math.min(2, p.density / rest));
+        const r = Math.round(56 + Math.min(1, Math.max(0, ratio - 0.8)) * 195);
+        const g = Math.round(189 - Math.min(1, Math.max(0, ratio - 1.0)) * 120);
+        const b = Math.round(248 - Math.min(1, Math.max(0, ratio - 1.1)) * 140);
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.85)`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Soft glossy droplet look
+        ctx.fillStyle = this.withAlpha(p.color, 0.36);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius * 1.45, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = this.withAlpha(p.color, 0.84);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius * 0.92, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  private drawDestructionDebug(ctx: CanvasRenderingContext2D, world: World): void {
+    const entries = world.destruction.getDestructibleEntries();
+    if (entries.length === 0) return;
+    ctx.save();
+    for (const e of entries) {
+      const barW = 34;
+      const barH = 4;
+      const x = e.body.position.x - barW * 0.5;
+      const y = e.body.aabb.minY - 10;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+      ctx.fillRect(x, y, barW, barH);
+      ctx.fillStyle = e.ratio > 0.55 ? '#34D399' : e.ratio > 0.25 ? '#FBBF24' : '#FB7185';
+      ctx.fillRect(x, y, barW * e.ratio, barH);
+    }
     ctx.restore();
   }
 
@@ -864,21 +1086,23 @@ export class CanvasRenderer2D {
 
   private drawGrid(
     ctx: CanvasRenderingContext2D,
-    width: number,
-    height: number,
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number,
     isLightBg: boolean
   ): void {
     const step = 40;
     ctx.strokeStyle = isLightBg ? 'rgba(15, 23, 42, 0.08)' : 'rgba(148, 163, 184, 0.06)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let x = 0; x <= width; x += step) {
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
+    for (let x = minX; x <= maxX; x += step) {
+      ctx.moveTo(x, minY);
+      ctx.lineTo(x, maxY);
     }
-    for (let y = 0; y <= height; y += step) {
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
+    for (let y = minY; y <= maxY; y += step) {
+      ctx.moveTo(minX, y);
+      ctx.lineTo(maxX, y);
     }
     ctx.stroke();
   }

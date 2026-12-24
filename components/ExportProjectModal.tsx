@@ -69,6 +69,7 @@ export default function ExportProjectModal({
     : activePresetId || 'alpha-project';
 
   const [mode, setMode] = useState<'workspace' | 'project' | 'library'>('workspace');
+  const [libraryVariant, setLibraryVariant] = useState<'core' | 'full'>('core');
   const [projectName, setProjectName] = useState<string>(defaultName);
   const [includeAssets, setIncludeAssets] = useState<boolean>(true);
   const [forceIncludeEngine, setForceIncludeEngine] = useState<boolean>(false);
@@ -244,7 +245,8 @@ export default function ExportProjectModal({
 
       const exportRes = await FileExporter.exportStandaloneProject({
         mode,
-        projectName: projectName.trim() || defaultName,
+        libraryVariant: mode === 'library' ? libraryVariant : undefined,
+        projectName: mode === 'library' ? 'Alpha' : projectName.trim() || defaultName,
         entryPath,
         entryCode: code,
         selectedScenes: selectedScenes.length > 0 ? selectedScenes : [entryPath],
@@ -384,14 +386,66 @@ export default function ExportProjectModal({
             >
               <div className="flex items-center gap-1.5 font-semibold">
                 <Package className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>Alpha Engine Only</span>
+                <span>Export as Alpha Library</span>
               </div>
               <p className="text-[11px] text-slate-400 mt-1 leading-snug">
-                All physics files, functions, types, presets, Box2D v3, and Ink &amp; Bones as a
-                reusable library package.
+                Complete standalone <code className="font-mono">Alpha.zip</code> (<code className="font-mono">Alpha/</code>) with <code className="font-mono">src/</code>, ESM <code className="font-mono">dist/</code>, <code className="font-mono">.d.ts</code> types &amp; docs.
               </p>
             </button>
           </div>
+
+          {mode === 'library' && (
+            <div className="rounded-lg border border-slate-700/90 bg-slate-900/70 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-slate-100">Standalone Library Export Option</div>
+                <span className="font-mono text-[10px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded">
+                  Downloads Alpha.zip → Alpha/
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLibraryVariant('core');
+                    setResult(null);
+                  }}
+                  className={`text-left p-2.5 rounded-md border transition-colors ${
+                    libraryVariant === 'core'
+                      ? 'border-emerald-500 bg-emerald-500/10 text-white'
+                      : 'border-slate-700/80 bg-slate-950/60 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <div className="font-semibold text-[11.5px]">Option A: Complete Alpha Library (Default)</div>
+                  <p className="text-[10.5px] text-slate-400 mt-1 leading-snug">
+                    100% of core physics, bodies, fluid, destruction, laws, collision/SAT, joints, assemblies, nature, math, console, Ink &amp; Bones &amp; Box2D. Excludes DOM canvas adapters.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLibraryVariant('full');
+                    setResult(null);
+                  }}
+                  className={`text-left p-2.5 rounded-md border transition-colors ${
+                    libraryVariant === 'full'
+                      ? 'border-sky-500 bg-sky-500/10 text-white'
+                      : 'border-slate-700/80 bg-slate-950/60 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <div className="font-semibold text-[11.5px]">Option B: Complete + Optional Integrations</div>
+                  <p className="text-[10.5px] text-slate-400 mt-1 leading-snug">
+                    Complete physics library plus standalone <code className="font-mono">CanvasRenderer2D</code> &amp; <code className="font-mono">mountAlpha()</code> browser integrations. Zero playground UI.
+                  </p>
+                </button>
+              </div>
+
+              <div className="rounded-md border border-slate-800 bg-slate-950/70 px-3 py-2 text-[10.5px] text-slate-300 leading-relaxed">
+                Unzips cleanly to a single <code className="font-mono text-sky-300">Alpha/</code> root directory (<code className="font-mono">src/</code>, <code className="font-mono">dist/esm/</code>, <code className="font-mono">dist/types/</code>, <code className="font-mono">examples/</code>, <code className="font-mono">docs/</code>, <code className="font-mono">tests/</code>, <code className="font-mono">API_REFERENCE.md</code>). Import with zero website or NPM dependencies.
+              </div>
+            </div>
+          )}
 
           {/* Shared Workspace Root Controls */}
           {mode === 'workspace' && (
@@ -624,16 +678,19 @@ export default function ExportProjectModal({
               </div>
               <div className="text-[11px] text-emerald-100/90 font-mono space-y-1">
                 <div>
-                  {result.stats.totalTextFiles} files written · {result.stats.sceneCount ?? 1} scene(s) ·{' '}
-                  {result.stats.userCodeFiles} scripts · {result.stats.assetCount} assets ·{' '}
+                  {result.stats.totalTextFiles} files packaged
+                  {result.zipByteSize ? ` (${formatBytes(result.zipByteSize)} ZIP)` : ''}
+                  {result.mode === 'library'
+                    ? ` · ${result.libraryVariant === 'full' ? 'Option B (+ Integrations)' : 'Option A (Core Library)'}`
+                    : ` · ${result.stats.sceneCount ?? 1} scene(s) · ${result.stats.userCodeFiles} scripts · ${result.stats.assetCount} assets`}
+                  {' · '}
                   {result.verifiedExports.missingExports === 0
-                    ? `Verified ${result.verifiedExports.checkedFiles} JS modules (0 missing exports)`
+                    ? `Verified ${result.verifiedExports.checkedFiles} ESM modules (${result.verifiedExports.exportedSymbolsCount} exports)`
                     : `${result.verifiedExports.missingExports} export issues`}
                 </div>
                 {result.pipelineReport && (
                   <div className="text-emerald-200/80">
-                    Pipeline: {result.pipelineReport.stages.length}/11 stages passed ·{' '}
-                    {result.pipelineReport.dependencies.resolvedModulesCount} scene deps · strict tsc &amp; security verified
+                    Strict TS + .d.ts emission + ESM graph + zero-GUI isolation verified
                   </div>
                 )}
                 {result.engineUpToDate && result.stats.engineBytesSkipped > 0 && (
@@ -642,7 +699,16 @@ export default function ExportProjectModal({
                   </div>
                 )}
               </div>
-              {mode !== 'library' && (
+              {result.mode === 'library' ? (
+                <div className="text-[11px] text-slate-200 bg-slate-950/60 rounded p-2.5 font-mono space-y-1">
+                  <div className="text-emerald-300 font-sans font-semibold text-[11px] mb-1">
+                    Unzip Alpha.zip, then run inside Alpha/:
+                  </div>
+                  <div># Run self-verification tests: node tests/verify-alpha-library.mjs</div>
+                  <div># Run physics demo: node examples/runnable-node-demo.js</div>
+                  <div># TS/JS import: import &#123; World, createGravityLaw, RigidBody &#125; from &apos;./src/index&apos;</div>
+                </div>
+              ) : (
                 <div className="text-[11px] text-slate-200 bg-slate-950/60 rounded p-2.5 font-mono space-y-1">
                   <div className="text-sky-300 font-sans font-semibold text-[11px] mb-1">
                     Open folder in VS Code and press Ctrl+Shift+B (Cmd+Shift+B on Mac) to build &amp; view output:
@@ -689,7 +755,7 @@ export default function ExportProjectModal({
                 <Download className="w-3.5 h-3.5" />
                 <span>
                   {mode === 'library'
-                    ? 'Download alpha-engine.zip'
+                    ? 'Export as Alpha Library'
                     : mode === 'workspace'
                     ? rootHandle
                       ? willSkipEngine

@@ -34,7 +34,7 @@ import {
   createSpeedLimitLaw,
   createWindowBoundaryLaw,
 } from './laws';
-import { AABB, IVec2, Vec2, aabbOverlaps, clamp } from './math';
+import { AABB, IVec2, Vec2, aabbOverlaps, clamp, formatSizePercent, parseSizePercent } from './math';
 import { ParticleSystem } from './particles';
 import { RigidBody } from './rigidBody';
 import { SoftBody, SoftNode } from './softBody';
@@ -45,6 +45,10 @@ import {
   stopAllAudio as stopAllAudioFn,
   stopAudio as stopAudioFn,
 } from './media';
+import { alphaConsole } from './console';
+import { DestructionManager } from './destruction';
+import { FluidSimulator } from './fluid';
+import { NatureEntityHandle, SpriteNatureConfig, buildSpriteEntity } from './nature';
 import type {
   AudioPlayOptions,
   BackgroundImageConfig,
@@ -55,6 +59,7 @@ import type {
   CollisionManifold,
   ConditionalAudioOptions,
   ContactDiagnostics,
+  CreateBodyConfig,
   FluidRegionConfig,
   ForceFieldConfig,
   JointConfig,
@@ -82,8 +87,12 @@ interface CachedManifold {
 }
 
 export interface WorldConfig {
+  /** Breadth (horizontal span) of the physics simulation & collision area */
   width?: number;
+  /** Length/height (vertical span) of the physics simulation & collision area */
   height?: number;
+  /** Output window size declared in "%" (e.g. "100%"). 100% covers the entire device screen in landscape mode. */
+  size?: string | number;
   gravity?: IVec2;
   backgroundColor?: string;
   backgroundImage?: string | BackgroundImageConfig;
@@ -105,6 +114,113 @@ export interface WorldConfig {
   randomSeed?: number | null;
 }
 
+export function getSafePhysicsBounds(world: unknown): { x: number; y: number; width: number; height: number } {
+  if (
+    world &&
+    typeof (world as { getPhysicsBounds?: () => { x: number; y: number; width: number; height: number } })
+      .getPhysicsBounds === 'function'
+  ) {
+    try {
+      return (
+        world as { getPhysicsBounds: () => { x: number; y: number; width: number; height: number } }
+      ).getPhysicsBounds();
+    } catch {
+      // Fall through to fallback extraction if calling getPhysicsBounds fails
+    }
+  }
+  const obj = (world ?? {}) as {
+    windows?: Array<{ x?: number; y?: number; width?: number; height?: number; left?: number; top?: number; right?: number; bottom?: number }>;
+    defaultPhysicsWidth?: number;
+    defaultPhysicsHeight?: number;
+    width?: number;
+    height?: number;
+  };
+  const wins = Array.isArray(obj.windows) ? obj.windows : [];
+  if (wins.length === 1 && wins[0] && Number.isFinite(wins[0].width) && Number.isFinite(wins[0].height)) {
+    const w = wins[0];
+    return { x: w.x ?? 0, y: w.y ?? 0, width: Math.max(80, w.width!), height: Math.max(80, w.height!) };
+  }
+  if (wins.length > 1) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const win of wins) {
+      const left = win.left ?? win.x ?? 0;
+      const top = win.top ?? win.y ?? 0;
+      const right = win.right ?? (win.x ?? 0) + (win.width ?? 0);
+      const bottom = win.bottom ?? (win.y ?? 0) + (win.height ?? 0);
+      if (left < minX) minX = left;
+      if (top < minY) minY = top;
+      if (right > maxX) maxX = right;
+      if (bottom > maxY) maxY = bottom;
+    }
+    if (Number.isFinite(minX) && Number.isFinite(maxX) && maxX > minX) {
+      return {
+        x: minX,
+        y: minY,
+        width: Math.max(80, maxX - minX),
+        height: Math.max(80, maxY - minY),
+      };
+    }
+  }
+  const defaultW = Number.isFinite(obj.defaultPhysicsWidth)
+    ? obj.defaultPhysicsWidth!
+    : Number.isFinite(obj.width)
+    ? obj.width!
+    : 900;
+  const defaultH = Number.isFinite(obj.defaultPhysicsHeight)
+    ? obj.defaultPhysicsHeight!
+    : Number.isFinite(obj.height)
+    ? obj.height!
+    : 540;
+  return { x: 0, y: 0, width: Math.max(80, defaultW), height: Math.max(80, defaultH) };
+}
+
+export function getSafeSizePercent(world: unknown, fallback: number = 100): number {
+  if (
+    world &&
+    typeof (world as { getSizePercent?: () => number }).getSizePercent === 'function'
+  ) {
+    try {
+      return (world as { getSizePercent: () => number }).getSizePercent();
+    } catch {
+      // Fall through to fallback extraction if getSizePercent fails
+    }
+  }
+  const obj = (world ?? {}) as {
+    size?: string | number;
+    windows?: Array<{ size?: string | number }>;
+  };
+  const raw = obj.windows?.[0]?.size ?? obj.size;
+  return parseSizePercent(raw, fallback);
+}
+
+export function ensureWorldCompatibility(world: unknown): void {
+  if (!world || typeof world !== 'object') return;
+  const anyWorld = world as Record<string, unknown>;
+  if (typeof anyWorld.getPhysicsBounds !== 'function') {
+    anyWorld.getPhysicsBounds = function (this: unknown) {
+      return getSafePhysicsBounds(this);
+    };
+  }
+  if (typeof anyWorld.getSizePercent !== 'function') {
+    anyWorld.getSizePercent = function (this: unknown) {
+      return getSafeSizePercent(this);
+    };
+  }
+  if (typeof anyWorld.setSize !== 'function') {
+    anyWorld.setSize = function (this: unknown, size: string | number) {
+      const formatted = formatSizePercent(size, getSafeSizePercent(this));
+      (this as { size?: string }).size = formatted;
+      const wins = (this as { windows?: Array<{ setSize?: (s: string) => void }> }).windows;
+      if (wins && wins[0] && typeof wins[0].setSize === 'function') {
+        wins[0].setSize(formatted);
+      }
+    };
+  }
+}
+
 export class World {
   windows: AlphaWindow[] = [];
   rigidBodies: RigidBody[] = [];
@@ -113,9 +229,16 @@ export class World {
   forceFields: ForceFieldEntity[] = [];
   fluidRegions: FluidRegionEntity[] = [];
   particles: ParticleSystem = new ParticleSystem();
+  /** Modular Destructible World Subsystem (damage, polygon fragmentation, breakable joints, deferred mutation). */
+  destruction: DestructionManager = new DestructionManager();
+  /** Modular 2D SPH Fluid Simulator (separate from decorative ParticleSystem). */
+  fluid: FluidSimulator = new FluidSimulator();
   laws: Law[] = [];
   animator: AnimationController = new AnimationController();
   puppets: InkPuppetRig[] = [];
+  /** HTML5 elements or markup strings mounted inside the same output window as the physics canvas. */
+  htmlOverlays: unknown[] = [];
+  private htmlOverlayListeners = new Set<() => void>();
   ragdolls: Array<{
     groupIndex: number;
     bones: Array<{ name: string; body: RigidBody; joint: Joint | null }>;
@@ -126,12 +249,15 @@ export class World {
     clearAnimations: () => void;
   }> = [];
 
+  size: string;
   backgroundColor: string;
   backgroundImage: BackgroundImageConfig | null = null;
   velocityIterations: number;
   positionIterations: number;
   subSteps: number;
   timeScale: number;
+  private readonly defaultPhysicsWidth: number;
+  private readonly defaultPhysicsHeight: number;
 
   time: number = 0;
   stepCount: number = 0;
@@ -202,6 +328,9 @@ export class World {
   private fluidCounter = 1;
 
   constructor(config: WorldConfig = {}) {
+    this.defaultPhysicsWidth = Math.max(80, Number.isFinite(config.width) ? config.width! : 900);
+    this.defaultPhysicsHeight = Math.max(80, Number.isFinite(config.height) ? config.height! : 560);
+    this.size = formatSizePercent(config.size, 100);
     this.backgroundColor = config.backgroundColor ?? '#0B111E';
     if (config.backgroundImage) {
       this.setBackgroundImage(config.backgroundImage);
@@ -241,8 +370,9 @@ export class World {
         title: 'Primary Chamber',
         x: 0,
         y: 0,
-        width: config.width ?? 900,
-        height: config.height ?? 560,
+        width: this.defaultPhysicsWidth,
+        height: this.defaultPhysicsHeight,
+        size: this.size,
         wallMode: 'solid',
         wallRestitution: 0.45,
         wallFriction: 0.3,
@@ -252,6 +382,11 @@ export class World {
 
     const g = config.gravity ?? { x: 0, y: 480 };
     this.installDefaultLaws(g.x, g.y);
+
+    this.getPhysicsBounds = this.getPhysicsBounds.bind(this);
+    this.getSizePercent = this.getSizePercent.bind(this);
+    this.setSize = this.setSize.bind(this);
+    ensureWorldCompatibility(this);
   }
 
   /** Sets an optional Mulberry32 PRNG seed for deterministic explode() scatter; pass null for Math.random. */
@@ -445,6 +580,51 @@ export class World {
   clearBackgroundImage(): this {
     this.backgroundImage = null;
     return this;
+  }
+
+  /**
+   * Mount a standard HTML5 element (or HTML string) inside the same output window as the physics canvas.
+   * Returns a cleanup function that removes the mounted overlay.
+   */
+  mountHTML(elementOrHtml: unknown): () => void {
+    this.htmlOverlays.push(elementOrHtml);
+    this.notifyHTMLOverlayListeners();
+    return () => {
+      const idx = this.htmlOverlays.indexOf(elementOrHtml);
+      if (idx >= 0) {
+        this.htmlOverlays.splice(idx, 1);
+        this.notifyHTMLOverlayListeners();
+      }
+    };
+  }
+
+  /** Remove all HTML5 overlays mounted on this world. */
+  clearHTML(): this {
+    if (this.htmlOverlays.length === 0) return this;
+    this.htmlOverlays = [];
+    this.notifyHTMLOverlayListeners();
+    return this;
+  }
+
+  getHTMLOverlays(): readonly unknown[] {
+    return this.htmlOverlays;
+  }
+
+  onHTMLOverlayChange(listener: () => void): () => void {
+    this.htmlOverlayListeners.add(listener);
+    return () => {
+      this.htmlOverlayListeners.delete(listener);
+    };
+  }
+
+  private notifyHTMLOverlayListeners(): void {
+    for (const listener of this.htmlOverlayListeners) {
+      try {
+        listener();
+      } catch {
+        // Never allow overlay subscribers to disrupt physics stepping
+      }
+    }
   }
 
   /**
@@ -708,9 +888,57 @@ export class World {
     return animateFn(this, target);
   }
 
+  setSize(size: string | number): void {
+    const formatted = formatSizePercent(size, this.getSizePercent());
+    this.size = formatted;
+    if (this.windows[0]) {
+      this.windows[0].setSize(formatted);
+    }
+  }
+
+  getSizePercent(): number {
+    return parseSizePercent(this.windows[0]?.size ?? this.size, 100);
+  }
+
+  getPhysicsBounds(): { x: number; y: number; width: number; height: number } {
+    if (this.windows.length === 0) {
+      return {
+        x: 0,
+        y: 0,
+        width: this.defaultPhysicsWidth,
+        height: this.defaultPhysicsHeight,
+      };
+    }
+    if (this.windows.length === 1) {
+      const w = this.windows[0];
+      return { x: w.x, y: w.y, width: w.width, height: w.height };
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const win of this.windows) {
+      if (win.left < minX) minX = win.left;
+      if (win.top < minY) minY = win.top;
+      if (win.right > maxX) maxX = win.right;
+      if (win.bottom > maxY) maxY = win.bottom;
+    }
+    return {
+      x: Number.isFinite(minX) ? minX : 0,
+      y: Number.isFinite(minY) ? minY : 0,
+      width: Math.max(80, maxX - minX),
+      height: Math.max(80, maxY - minY),
+    };
+  }
+
   setWindowProperties(
     id: string,
     updates: {
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+      size?: string | number;
       wallMode?: AlphaWindow['wallMode'];
       wallRestitution?: number;
       wallFriction?: number;
@@ -720,6 +948,17 @@ export class World {
   ): void {
     const win = this.getWindow(id);
     if (!win) return;
+    if (updates.x !== undefined && Number.isFinite(updates.x)) win.x = updates.x;
+    if (updates.y !== undefined && Number.isFinite(updates.y)) win.y = updates.y;
+    if (updates.width !== undefined || updates.height !== undefined) {
+      win.setDimensions(updates.width ?? win.width, updates.height ?? win.height);
+    }
+    if (updates.size !== undefined) {
+      win.setSize(updates.size);
+      if (win === this.windows[0] || win.id === 'main') {
+        this.size = win.size;
+      }
+    }
     if (updates.wallMode !== undefined) win.wallMode = updates.wallMode;
     if (updates.wallRestitution !== undefined) win.wallRestitution = updates.wallRestitution;
     if (updates.wallFriction !== undefined) win.wallFriction = updates.wallFriction;
@@ -787,6 +1026,41 @@ export class World {
     body.snapshotTransform();
     this.rigidBodies.push(body);
     return body;
+  }
+
+  /** Convenience factory supporting `type: 'dynamic' | 'static' | 'kinematic' | 'sensor'` and `rigidness` (0..1). */
+  createBody(config: CreateBodyConfig = {}): RigidBody {
+    const bodyType = config.type ?? (config.isSensor ? 'sensor' : config.isStatic ? 'static' : 'dynamic');
+    const shape = config.shape ?? 'box';
+    const isStatic = bodyType === 'static' || bodyType === 'kinematic';
+    const isSensor = bodyType === 'sensor';
+    const width = config.width ?? (shape === 'box' ? 48 : undefined);
+    const height = config.height ?? (shape === 'box' ? 48 : undefined);
+    const radius = config.radius ?? (shape === 'circle' || shape === 'capsule' ? 22 : undefined);
+    const body = this.addRigidBody({
+      ...config,
+      shape,
+      position: config.position ?? { x: 200, y: 200 },
+      width,
+      height,
+      radius,
+      isStatic,
+      isSensor,
+      rigidness: config.rigidness ?? (isStatic ? 1 : 0.85),
+    });
+    if (bodyType === 'kinematic') {
+      body.userData = { ...body.userData, kinematic: true };
+    }
+    return body;
+  }
+
+  /** Build a physics entity from an image according to its `nature` ('rigid' | 'softbody' | 'ragdoll'). */
+  createSprite(config: SpriteNatureConfig): NatureEntityHandle {
+    return buildSpriteEntity(this, config);
+  }
+
+  getRigidBodyById(id: string): RigidBody | undefined {
+    return this.rigidBodies.find((b) => b.id === id);
   }
 
   removeRigidBody(id: string): void {
@@ -861,11 +1135,13 @@ export class World {
     return joint;
   }
 
-  removeJoint(id: string): void {
+  removeJoint(id: string): boolean {
     const before = this.joints.length;
     this.joints = this.joints.filter((j) => j.id !== id);
-    if (this.joints.length !== before) this.jointsDirty = true;
+    const removed = this.joints.length !== before;
+    if (removed) this.jointsDirty = true;
     this.animator.tracks = this.animator.tracks.filter((t) => t.joint?.id !== id);
+    return removed;
   }
 
   addForceField(config: ForceFieldConfig): ForceFieldEntity {
@@ -1206,6 +1482,10 @@ export class World {
       this.stepSub(subDt);
     }
 
+    // Flush deferred destruction operations (fractures, joint breaks, expired shards) strictly after stepping
+    this.destruction.stepFragmentLifetimes(scaledDt);
+    this.destruction.flushDeferred(this);
+
     for (const puppet of this.puppets) {
       puppet.step(scaledDt);
     }
@@ -1214,7 +1494,11 @@ export class World {
     this.stepCount++;
 
     for (const cb of this.afterStepListeners) {
-      cb(scaledDt, this);
+      try {
+        cb(scaledDt, this);
+      } catch (err) {
+        alphaConsole.reportPhysicsError('physics', err, 'afterStep listener threw');
+      }
     }
 
     const endMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1814,6 +2098,19 @@ export class World {
     this.currContactPairsBuf = this.prevContactPairs;
     this.prevContactPairs = currContactPairs;
 
+    // 4b. Evaluate collision-based destruction damage (deferred mutations only)
+    if (this.destruction.enabled && manifolds.length > 0) {
+      for (let i = 0; i < manifolds.length; i++) {
+        const m = manifolds[i];
+        if (m.bodyA.isSensor || m.bodyB.isSensor) continue;
+        const relVx = m.bodyB.velocity.x - m.bodyA.velocity.x;
+        const relVy = m.bodyB.velocity.y - m.bodyA.velocity.y;
+        const relSpeed = Math.hypot(relVx, relVy);
+        const cp = m.contacts[0]?.position;
+        this.destruction.recordImpact(m.bodyA, m.bodyB, m.normal, relSpeed, cp);
+      }
+    }
+
     // 5. Warm-Started Sequential Impulse Velocity Solver (Joints + Rigid Contacts)
     // Filter out pairs whose velocity impulse was already solved at impact time by CCD
     const velManifolds =
@@ -1923,6 +2220,19 @@ export class World {
 
     // 9. Particle System interactions
     this.particles.step(dt, this.solidBodiesBuf, airDrag);
+
+    // 9b. SPH Fluid Simulation (separate from decorative ParticleSystem)
+    if (this.fluid.enabled && (this.fluid.particles.length > 0 || this.fluid.emitters.length > 0)) {
+      const gLaw = this.getLaw('gravity');
+      const gx = gLaw?.enabled ? Number(gLaw.params?.gx ?? 0) : 0;
+      const gy = gLaw?.enabled ? Number(gLaw.params?.gy ?? 480) : 0;
+      this.fluid.step(dt, this, { x: gx, y: gy });
+    }
+
+    // 9c. Evaluate breakable joints against solved impulses/stretches (queued for deferred flush)
+    if (this.destruction.enabled) {
+      this.destruction.evaluateBreakableJoints(dt);
+    }
 
     // 10. Post-integrate Laws
     for (let i = 0; i < this.laws.length; i++) {
@@ -2194,7 +2504,9 @@ export class World {
 
       const effK =
         invMassSum + rACrossN * rACrossN * a.invInertia + rBCrossN * rBCrossN * b.invInertia;
-      const impulse = -cErr / Math.max(1e-8, effK);
+      const compliance = (a.getCompliance() + b.getCompliance()) * 0.5;
+      const stiffnessFactor = clamp(1 - compliance * 0.72, 0.28, 1);
+      const impulse = (-cErr * stiffnessFactor) / Math.max(1e-8, effK);
       if (impulse <= 0 || !Number.isFinite(impulse)) continue;
 
       const px = nx * impulse;
@@ -2352,6 +2664,8 @@ export class World {
       softBodyCount: this.softBodies.length,
       softNodeCount,
       particleCount: this.particles.particles.length,
+      fluidParticleCount: this.fluid.particles.length,
+      fragmentCount: this.destruction.getStats().activeFragments,
       jointCount: this.joints.length,
       activeCollisionCount: this.activeManifolds.length,
       kineticEnergy: safeKE,
@@ -2372,6 +2686,9 @@ export class World {
     this.forceFields = [];
     this.fluidRegions = [];
     this.particles.clear();
+    this.destruction.clear();
+    this.fluid.clear();
+    this.clearHTML();
     this.activeManifolds = [];
     this.prevContactPairs.clear();
     this.currContactPairsBuf.clear();

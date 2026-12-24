@@ -118,6 +118,17 @@ These can be used for:
 - Linked objects.
 - Swinging structures.
 - Mechanical connections.
+
+---
+
+### Publishing Systems (v1.1+)
+
+- **Developer Console (`alphaConsole`)**: `log`, `info`, `debug`, `warn`, `error`, circular-safe object/array inspection, timestamps, stack traces, repeat collapsing, search/level/source filtering, clear, and **unlimited entries by default** (optional finite cap). Integrated into the playground drawer and standalone exported runtime (`window.alphaConsole`). Native `console.*` calls in user scripts mirror automatically to `alphaConsole`.
+- **Destructible World (`world.destruction`)**: Damage-based destruction, deterministic Sutherland-Hodgman convex polygon fragmentation, momentum transfer, breakable joints (impulse/stretch/torque), configurable thresholds, **unlimited fragments & event history by default** (optional finite cap), fragment lifetimes, and strictly deferred world mutations flushed after substeps.
+- **SPH 2D Fluid Simulator (`world.fluid`)**: Separate from the decorative `ParticleSystem`. Reuses `SpatialHashGrid` for neighbor queries with Poly6 density, Spiky pressure gradient, Laplacian viscosity, approximate surface tension cohesion, gravity, fluid emitters, containers, bidirectional rigid-body interaction, buoyancy, and debug visualization. **Unlimited particles by default** (optional finite cap via `setMaxParticles(n)`).
+- **Rigidness (`0–1`) & `world.createBody()`**: Unified `rigidness` property (`0` = flexible/compliant, `1` = rigid/stiff) wired to contact compliance, softbody stiffness/damping/PBD iterations, and joint rigidness independently of mass, density, and tear strength.
+- **Nature — Image to Physics (`world.createSprite()`)**: Converts images into `'rigid'` (with alpha-contour convex hull helper `extractColliderFromImageData`), `'softbody'` (editable UV-mapped triangle mesh with affine canvas rendering), or `'ragdoll'` (articulated multi-bone skeleton with honest guidance warning when a single flat image has no `boneSprites` map).
+- **Native JS/TS Built-ins, HTML5 & React TSX (Same Output Window)**: Full ES2023 + DOM built-ins (`Math`, `Date`, `JSON`, `Map`, `Set`, `Promise`, `console`, etc.), React 19 TSX/JSX compilation, and `world.mountHTML()` / returned `{ world, ui }` overlays layered directly inside the same output window as the physics canvas (and inside `#alpha-ui-overlay` in exported standalone builds).
 - Physics-driven interaction systems.
 
 7. Assemblies and Ragdolls

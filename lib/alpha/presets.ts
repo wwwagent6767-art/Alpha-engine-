@@ -3344,4 +3344,364 @@ export function build() {
       return { world };
     },
   },
+  {
+    id: 'master_systems_lab',
+    name: 'Destruction, SPH Fluid & Nature Lab',
+    category: 'physics',
+    summary:
+      'Showcases deferred polygon fragmentation, breakable joints, SPH 2D fluid simulation with rigid-body buoyancy, rigidness (0-1) comparison, and UV-mapped sprite softbody/rigid modes.',
+    code: `import { World, alphaConsole } from 'alpha';
+
+export function build() {
+  const world = new World({ width: 900, height: 540, gravity: { x: 0, y: 460 } });
+  alphaConsole.info('Loaded Destruction, SPH Fluid & Nature Lab');
+
+  // 1. SPH Fluid tank with buoyant floating block
+  world.fluid.addContainer({ x: 30, y: 210, width: 320, height: 290, color: '#0EA5E9' });
+  world.fluid.spawnBlock(80, 290, 9, 6, 15, '#38BDF8');
+  world.createBody({
+    type: 'dynamic',
+    shape: 'box',
+    label: 'Buoyant Raft',
+    position: { x: 185, y: 255 },
+    width: 72,
+    height: 22,
+    density: 0.45,
+    rigidness: 0.9,
+    color: '#F59E0B',
+  });
+
+  // 2. Destructible stone crates stacked above static anvil
+  world.createBody({
+    type: 'static',
+    shape: 'box',
+    label: 'Anvil Platform',
+    position: { x: 560, y: 485 },
+    width: 300,
+    height: 24,
+    color: '#475569',
+  });
+  for (let i = 0; i < 3; i++) {
+    const crate = world.createBody({
+      type: 'dynamic',
+      shape: 'box',
+      label: \`Destructible_\${i + 1}\`,
+      position: { x: 520 + i * 56, y: 390 - i * 38 },
+      width: 52,
+      height: 52,
+      rigidness: 0.95,
+      color: '#F59E0B',
+      strokeColor: '#FDE68A',
+    });
+    world.destruction.makeDestructible(crate, {
+      maxHealth: 60,
+      damageThreshold: 80,
+      fragmentCount: 5,
+      fragmentLife: 14,
+      shatterImpulse: 105,
+    });
+  }
+
+  // 3. Softbody textured sprite comparing low rigidness (squishy)
+  world.createSprite({
+    image: 'assets/sprites/bird_hero.svg',
+    nature: 'softbody',
+    position: { x: 740, y: 170 },
+    width: 108,
+    height: 108,
+    rigidness: 0.3,
+    meshCols: 4,
+    meshRows: 4,
+    pinnedIndices: [0, 3],
+  });
+
+  return { world };
+}`,
+    build: () => {
+      const world = new alpha.World({ width: 900, height: 540, gravity: { x: 0, y: 460 } });
+      alpha.alphaConsole.info('Loaded Destruction, SPH Fluid & Nature Lab');
+
+      world.fluid.addContainer({ x: 30, y: 210, width: 320, height: 290, color: '#0EA5E9' });
+      world.fluid.spawnBlock(80, 290, 9, 6, 15, '#38BDF8');
+      world.createBody({
+        type: 'dynamic',
+        shape: 'box',
+        label: 'Buoyant Raft',
+        position: { x: 185, y: 255 },
+        width: 72,
+        height: 22,
+        density: 0.45,
+        rigidness: 0.9,
+        color: '#F59E0B',
+      });
+
+      world.createBody({
+        type: 'static',
+        shape: 'box',
+        label: 'Anvil Platform',
+        position: { x: 560, y: 485 },
+        width: 300,
+        height: 24,
+        color: '#475569',
+      });
+      for (let i = 0; i < 3; i++) {
+        const crate = world.createBody({
+          type: 'dynamic',
+          shape: 'box',
+          label: `Destructible_${i + 1}`,
+          position: { x: 520 + i * 56, y: 390 - i * 38 },
+          width: 52,
+          height: 52,
+          rigidness: 0.95,
+          color: '#F59E0B',
+          strokeColor: '#FDE68A',
+        });
+        world.destruction.makeDestructible(crate, {
+          maxHealth: 60,
+          damageThreshold: 80,
+          fragmentCount: 5,
+          fragmentLife: 14,
+          shatterImpulse: 105,
+        });
+      }
+
+      world.createSprite({
+        image: 'assets/sprites/bird_hero.svg',
+        nature: 'softbody',
+        position: { x: 740, y: 170 },
+        width: 108,
+        height: 108,
+        rigidness: 0.3,
+        meshCols: 4,
+        meshRows: 4,
+        pinnedIndices: [0, 3],
+      });
+
+      return { world };
+    },
+  },
+  {
+    id: 'html5_react_ui_lab',
+    name: 'HTML5 + React + Math UI Lab',
+    category: 'physics',
+    summary:
+      'Combines live Alpha physics bodies, native JS Math, console logging, and interactive HTML5/React headings, buttons, and a <dialog> box inside the exact same output window.',
+    code: `import { useState } from 'react';
+import { World } from 'alpha';
+
+export function build() {
+  const world = new World({ width: 900, height: 540, gravity: { x: 0, y: 480 } });
+
+  // Use native JS/TS built-ins (Math, Date, Map, JSON) & console
+  const radius = Math.round(20 + Math.abs(Math.sin(Math.PI / 3)) * 18);
+  console.log('Spawned with native Math', { radius, pi: Math.PI, now: new Date().toISOString() });
+
+  world.createBody({
+    type: 'static',
+    shape: 'box',
+    position: { x: 450, y: 500 },
+    width: 820,
+    height: 24,
+    color: '#334155',
+  });
+
+  for (let i = 0; i < 6; i++) {
+    const angle = (i / 6) * Math.PI * 2;
+    const x = 450 + Math.cos(angle) * 140;
+    const y = 240 + Math.sin(angle) * 60;
+    const box = world.createBody({
+      type: 'dynamic',
+      shape: i % 2 === 0 ? 'box' : 'circle',
+      position: { x, y },
+      width: 48,
+      height: 48,
+      radius,
+      rigidness: 0.85,
+      color: i % 2 === 0 ? '#38BDF8' : '#F59E0B',
+    });
+    world.destruction.makeDestructible(box, { maxHealth: 75, fragmentCount: 5 });
+  }
+
+  function Overlay() {
+    const [count, setCount] = useState(0);
+    const [dialogOpen, setDialogOpen] = useState(false);
+
+    const dropOrb = () => {
+      const n = count + 1;
+      setCount(n);
+      const x = 220 + (Math.random() * 460);
+      world.createBody({
+        type: 'dynamic',
+        shape: 'circle',
+        position: { x, y: 100 },
+        radius: 18 + Math.floor(Math.random() * 14),
+        restitution: 0.72,
+        color: n % 2 === 0 ? '#22D3EE' : '#FB7185',
+      });
+      console.info('Dropped orb #' + n, { totalBodies: world.rigidBodies.length });
+    };
+
+    return (
+      <div style={{ padding: 16, fontFamily: 'system-ui, sans-serif', color: '#F8FAFC' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, textShadow: '0 2px 6px rgba(0,0,0,0.65)' }}>
+            Alpha + React + HTML5 Stage
+          </h2>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              onClick={dropOrb}
+              style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #38BDF8', background: '#0EA5E9', color: '#082F49', fontWeight: 700, cursor: 'pointer' }}
+            >
+              Drop Orb ({count})
+            </button>
+            <button
+              type="button"
+              onClick={() => setDialogOpen(true)}
+              style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #64748B', background: 'rgba(15,23,42,0.85)', color: '#E2E8F0', fontWeight: 600, cursor: 'pointer' }}
+            >
+              Open Dialog
+            </button>
+          </div>
+        </div>
+
+        <dialog
+          open={dialogOpen}
+          style={{
+            marginTop: 48,
+            maxWidth: 340,
+            borderRadius: 10,
+            border: '1px solid #38BDF8',
+            background: 'rgba(15, 23, 42, 0.94)',
+            color: '#F8FAFC',
+            padding: 16,
+            boxShadow: '0 18px 40px rgba(0,0,0,0.55)',
+          }}
+        >
+          <h3 style={{ margin: '0 0 6px', fontSize: 15 }}>Same Output Window Dialog</h3>
+          <p style={{ margin: '0 0 12px', fontSize: 12, color: '#CBD5E1' }}>
+            Standard HTML5 &lt;dialog&gt;, headings, buttons, and React state run live on top of the physics canvas.
+          </p>
+          <button
+            type="button"
+            onClick={() => setDialogOpen(false)}
+            style={{ padding: '5px 12px', borderRadius: 6, border: 'none', background: '#38BDF8', color: '#0F172A', fontWeight: 700, cursor: 'pointer' }}
+          >
+            Close
+          </button>
+        </dialog>
+      </div>
+    );
+  }
+
+  return { world, ui: Overlay };
+}`,
+    build: () => {
+      const world = new alpha.World({ width: 900, height: 540, gravity: { x: 0, y: 480 } });
+      const radius = Math.round(20 + Math.abs(Math.sin(Math.PI / 3)) * 18);
+      alpha.alphaConsole.info('Loaded HTML5 + React + Math UI Lab', {
+        radius,
+        pi: Number(Math.PI.toFixed(4)),
+      });
+
+      world.createBody({
+        type: 'static',
+        shape: 'box',
+        position: { x: 450, y: 500 },
+        width: 820,
+        height: 24,
+        color: '#334155',
+      });
+
+      for (let i = 0; i < 6; i++) {
+        const angle = (i / 6) * Math.PI * 2;
+        const x = 450 + Math.cos(angle) * 140;
+        const y = 240 + Math.sin(angle) * 60;
+        const box = world.createBody({
+          type: 'dynamic',
+          shape: i % 2 === 0 ? 'box' : 'circle',
+          position: { x, y },
+          width: 48,
+          height: 48,
+          radius,
+          rigidness: 0.85,
+          color: i % 2 === 0 ? '#38BDF8' : '#F59E0B',
+        });
+        world.destruction.makeDestructible(box, { maxHealth: 75, fragmentCount: 5 });
+      }
+
+      if (typeof document !== 'undefined') {
+        let count = 0;
+        const root = document.createElement('div');
+        root.style.cssText = 'padding:16px;font-family:system-ui,sans-serif;color:#F8FAFC;';
+
+        const bar = document.createElement('div');
+        bar.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:12px;';
+
+        const heading = document.createElement('h2');
+        heading.textContent = 'Alpha + HTML5 + React Stage';
+        heading.style.cssText = 'margin:0;font-size:18px;font-weight:700;text-shadow:0 2px 6px rgba(0,0,0,0.65);';
+
+        const actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;gap:8px;';
+
+        const dropBtn = document.createElement('button');
+        dropBtn.type = 'button';
+        dropBtn.textContent = 'Drop Orb (0)';
+        dropBtn.style.cssText =
+          'padding:6px 12px;border-radius:6px;border:1px solid #38BDF8;background:#0EA5E9;color:#082F49;font-weight:700;cursor:pointer;';
+
+        const dialogBtn = document.createElement('button');
+        dialogBtn.type = 'button';
+        dialogBtn.textContent = 'Open Dialog';
+        dialogBtn.style.cssText =
+          'padding:6px 12px;border-radius:6px;border:1px solid #64748B;background:rgba(15,23,42,0.85);color:#E2E8F0;font-weight:600;cursor:pointer;';
+
+        const dialog = document.createElement('dialog');
+        dialog.style.cssText =
+          'margin-top:48px;max-width:340px;border-radius:10px;border:1px solid #38BDF8;background:rgba(15,23,42,0.94);color:#F8FAFC;padding:16px;box-shadow:0 18px 40px rgba(0,0,0,0.55);';
+        const dTitle = document.createElement('h3');
+        dTitle.textContent = 'Same Output Window Dialog';
+        dTitle.style.cssText = 'margin:0 0 6px;font-size:15px;';
+        const dBody = document.createElement('p');
+        dBody.textContent =
+          'Standard HTML5 <dialog>, headings, buttons, and React TSX run live inside the same output window. Click Run to switch to the editable React TSX overlay.';
+        dBody.style.cssText = 'margin:0 0 12px;font-size:12px;color:#CBD5E1;';
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.textContent = 'Close';
+        closeBtn.style.cssText =
+          'padding:5px 12px;border-radius:6px;border:none;background:#38BDF8;color:#0F172A;font-weight:700;cursor:pointer;';
+
+        dropBtn.addEventListener('click', () => {
+          count += 1;
+          dropBtn.textContent = `Drop Orb (${count})`;
+          const x = 220 + Math.random() * 460;
+          world.createBody({
+            type: 'dynamic',
+            shape: 'circle',
+            position: { x, y: 100 },
+            radius: 18 + Math.floor(Math.random() * 14),
+            restitution: 0.72,
+            color: count % 2 === 0 ? '#22D3EE' : '#FB7185',
+          });
+          alpha.alphaConsole.info(`Dropped orb #${count}`, { totalBodies: world.rigidBodies.length });
+        });
+        dialogBtn.addEventListener('click', () => {
+          dialog.open = true;
+        });
+        closeBtn.addEventListener('click', () => {
+          dialog.open = false;
+        });
+
+        dialog.append(dTitle, dBody, closeBtn);
+        actions.append(dropBtn, dialogBtn);
+        bar.append(heading, actions);
+        root.append(bar, dialog);
+        world.mountHTML(root);
+      }
+
+      return { world };
+    },
+  },
 ];

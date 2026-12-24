@@ -100,11 +100,21 @@ function compileTreeForNodeEsm(entryFiles) {
 try {
   fs.writeFileSync(path.join(tmpBuildDir, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
   fs.symlinkSync(path.join(repoRoot, 'node_modules'), path.join(tmpBuildDir, 'node_modules'), 'dir');
-  const testTsFile = path.join(repoRoot, 'tests', 'export-pipeline.test.ts');
-  compileTreeForNodeEsm([testTsFile]);
+  const exportTestTs = path.join(repoRoot, 'tests', 'export-pipeline.test.ts');
+  const systemsTestTs = path.join(repoRoot, 'tests', 'engine-systems.test.ts');
+  const libraryTestTs = path.join(repoRoot, 'tests', 'alpha-library-export.test.ts');
+  compileTreeForNodeEsm([exportTestTs, systemsTestTs, libraryTestTs]);
 
-  const compiledTestFile = path.join(tmpBuildDir, 'tests', 'export-pipeline.test.js');
-  const runRes = spawnSync('node', ['--test', compiledTestFile], {
+  const allCompiledTests = [
+    path.join(tmpBuildDir, 'tests', 'export-pipeline.test.js'),
+    path.join(tmpBuildDir, 'tests', 'engine-systems.test.js'),
+    path.join(tmpBuildDir, 'tests', 'alpha-library-export.test.js'),
+  ];
+  const filterArg = process.argv[2];
+  const compiledTests = filterArg
+    ? allCompiledTests.filter((p) => path.basename(p).includes(filterArg))
+    : allCompiledTests;
+  const runRes = spawnSync('node', ['--test', ...compiledTests], {
     cwd: repoRoot,
     stdio: 'inherit',
   });

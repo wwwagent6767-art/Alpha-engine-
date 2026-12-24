@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
+import {
+  type AlphaLibraryVariant,
+  buildAlphaLibraryPackage,
+} from './alphaLibraryExporter';
 import { getStandaloneMediaSource } from './standaloneMediaSource';
 import {
   ALPHA_LIBRARY_WARNING_SHORT,
@@ -51,6 +55,7 @@ const DIRECT_URL_PREFIXES = ['http://', 'https://', 'data:', 'blob:', '/'];
 
 export interface ExportRequestBody {
   mode?: unknown;
+  libraryVariant?: unknown;
   projectName?: unknown;
   entryPath?: unknown;
   entryCode?: unknown;
@@ -120,6 +125,7 @@ export interface ExportPipelineReport {
     traversalChecksPassed: boolean;
     externalDevRefsCount: number;
     backgroundEditingUiRemoved: boolean;
+    objectSpawningUiRemoved: boolean;
   };
 }
 
@@ -136,6 +142,10 @@ export interface ExportPipelineSuccess {
   ok: true;
   status: 200;
   mode: 'project' | 'library' | 'workspace';
+  libraryVariant?: AlphaLibraryVariant;
+  excludedModules?: string[];
+  includedIntegrations?: string[];
+  uncompressedBytes?: number;
   projectName: string;
   entryPath: string;
   engineVersion: string;
@@ -1206,6 +1216,105 @@ export function runExportPipeline(
     typeof body.knownEngineFingerprint === 'string' ? body.knownEngineFingerprint.trim() : '';
   const forceIncludeEngine = body.forceIncludeEngine === true;
 
+  if (mode === 'library') {
+    const libraryVariant: AlphaLibraryVariant =
+      body.libraryVariant === 'full' ? 'full' : 'core';
+    try {
+      const pkg = buildAlphaLibraryPackage(projectRoot, libraryVariant);
+      finishStage(
+        1,
+        'Project Validation',
+        'pass',
+        t0,
+        `Validated standalone Alpha Library export (${libraryVariant === 'full' ? 'Option B: Complete + Optional Integrations' : 'Option A: Complete Core Physics'}).`
+      );
+      finishStage(
+        7,
+        'Runtime Bundling',
+        'pass',
+        startTimer(),
+        `Compiled ${pkg.stats.distEsmFiles} ESM JS + ${pkg.stats.distTypeFiles} .d.ts files (${pkg.stats.exportedSymbolsCount} verified root exports) cleanly inside Alpha/.`
+      );
+      const report: ExportPipelineReport = {
+        stages,
+        scenes: [],
+        dependencies: {
+          resolvedModulesCount: pkg.stats.srcFiles,
+          reachableFiles: [],
+          unusedCodeFiles: pkg.excludedModules,
+        },
+        assets: {
+          totalPackagedAssets: 0,
+          referencedAssetCount: 0,
+          runtimeJsonAssets: [],
+          byCategory: { image: 0, audio: 0, font: 0, json: 0, other: 0 },
+          unusedAssets: [],
+        },
+        verifiedExports: {
+          checkedFiles: pkg.stats.distEsmFiles,
+          checkedImports: 0,
+          missingExports: 0,
+          exportedSymbolsCount: pkg.stats.exportedSymbolsCount,
+        },
+        security: {
+          traversalChecksPassed: true,
+          externalDevRefsCount: 0,
+          backgroundEditingUiRemoved: true,
+          objectSpawningUiRemoved: true,
+        },
+      };
+      const variantWarning =
+        libraryVariant === 'full'
+          ? 'Standalone Alpha 2D Physics Library (Option B: Core Physics + Optional Canvas Renderer & Runtime Integrations). Contains no website, GUI, or playground code.'
+          : 'Standalone Alpha 2D Physics Library (Option A: Complete Core Physics Engine). Contains no website, GUI, playground, or DOM canvas adapters.';
+      return {
+        ok: true,
+        status: 200,
+        mode: 'library',
+        libraryVariant,
+        excludedModules: pkg.excludedModules,
+        includedIntegrations: pkg.includedIntegrations,
+        uncompressedBytes: pkg.stats.uncompressedBytes,
+        projectName: 'Alpha',
+        entryPath: 'src/index.ts',
+        engineVersion: pkg.version,
+        engineFingerprint: pkg.fingerprint,
+        engineUpToDate: false,
+        engineFilesIncluded: true,
+        warning: variantWarning,
+        files: pkg.files,
+        engineFiles: pkg.files,
+        binaryAssetPaths: [],
+        runtimeJsonAssetPaths: [],
+        scenes: [],
+        verifiedExports: {
+          checkedFiles: pkg.stats.distEsmFiles,
+          missingExports: 0,
+          exportedSymbolsCount: pkg.stats.exportedSymbolsCount,
+        },
+        pipelineReport: report,
+        stats: {
+          totalTextFiles: pkg.stats.totalFiles,
+          engineModules: pkg.stats.engineModules,
+          inkModules: pkg.stats.inkModules,
+          box2dExports: pkg.stats.box2dExports,
+          userCodeFiles: 0,
+          sceneCount: 0,
+          assetCount: 0,
+          engineBytesSkipped: 0,
+        },
+      };
+    } catch (err) {
+      return failAt(
+        1,
+        'Project Validation',
+        t0,
+        500,
+        err instanceof Error ? err.message : 'Failed to build standalone Alpha library archive.'
+      );
+    }
+  }
+
   let library: StandaloneLibraryBundle;
   try {
     library = buildStandaloneAlphaLibrary(projectRoot);
@@ -1224,72 +1333,6 @@ export function runExportPipeline(
     !forceIncludeEngine &&
     Boolean(knownFingerprint) &&
     knownFingerprint === library.fingerprint;
-
-  if (mode === 'library') {
-    finishStage(1, 'Project Validation', 'pass', t0, 'Validated library-only export configuration.');
-    const outputFiles: Record<string, string> = {
-      ...library.files,
-      'ALPHA_DEPENDENCY_WARNING.txt': generateDependencyWarningFile('alpha-engine', './alpha-engine'),
-    };
-    const checkedJs = Object.keys(library.files).filter((k) => k.endsWith('.js')).length;
-    finishStage(7, 'Runtime Bundling', 'pass', startTimer(), `Bundled ${checkedJs} Alpha engine ESM modules.`);
-    const report: ExportPipelineReport = {
-      stages,
-      scenes: [],
-      dependencies: { resolvedModulesCount: checkedJs, reachableFiles: [], unusedCodeFiles: [] },
-      assets: {
-        totalPackagedAssets: 0,
-        referencedAssetCount: 0,
-        runtimeJsonAssets: [],
-        byCategory: { image: 0, audio: 0, font: 0, json: 0, other: 0 },
-        unusedAssets: [],
-      },
-      verifiedExports: {
-        checkedFiles: checkedJs,
-        checkedImports: 0,
-        missingExports: 0,
-        exportedSymbolsCount: library.indexExportNames.length,
-      },
-      security: {
-        traversalChecksPassed: true,
-        externalDevRefsCount: 0,
-        backgroundEditingUiRemoved: true,
-      },
-    };
-    return {
-      ok: true,
-      status: 200,
-      mode: 'library',
-      projectName: 'alpha-engine',
-      entryPath: '',
-      engineVersion: ENGINE_VERSION,
-      engineFingerprint: library.fingerprint,
-      engineUpToDate: false,
-      engineFilesIncluded: true,
-      warning: ALPHA_LIBRARY_WARNING_SHORT,
-      files: outputFiles,
-      engineFiles: library.files,
-      binaryAssetPaths: [],
-      runtimeJsonAssetPaths: [],
-      scenes: [],
-      verifiedExports: {
-        checkedFiles: checkedJs,
-        missingExports: 0,
-        exportedSymbolsCount: library.indexExportNames.length,
-      },
-      pipelineReport: report,
-      stats: {
-        totalTextFiles: Object.keys(outputFiles).length,
-        engineModules: library.engineFileCount,
-        inkModules: library.inkFileCount,
-        box2dExports: library.box2dExportCount,
-        userCodeFiles: 0,
-        sceneCount: 0,
-        assetCount: 0,
-        engineBytesSkipped: 0,
-      },
-    };
-  }
 
   const userCodeFiles = new Map<string, string>();
   let totalBytes = 0;
@@ -2563,6 +2606,22 @@ export function runExportPipeline(
     }
   }
 
+  const htmlOutLower = (projectFiles['index.html'] ?? '').toLowerCase();
+  if (
+    htmlOutLower.includes('data-alpha-tool') ||
+    htmlOutLower.includes('type="color"') ||
+    htmlOutLower.includes('background color')
+  ) {
+    prodIssues.push({
+      file: 'index.html',
+      line: 1,
+      column: 1,
+      code: 500,
+      stage: 'Production Validation',
+      message: 'Exported index.html must not contain object-spawning or background-color editing UI.',
+    });
+  }
+
   if (prodIssues.length > 0) {
     return failAt(
       10,
@@ -2632,6 +2691,7 @@ export function runExportPipeline(
       traversalChecksPassed: true,
       externalDevRefsCount,
       backgroundEditingUiRemoved: true,
+      objectSpawningUiRemoved: true,
     },
   };
 

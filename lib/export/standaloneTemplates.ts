@@ -1036,15 +1036,20 @@ export function generateStandaloneMainTs(opts: StandaloneMainOptions): string {
 
   return `import {
   World,
+  alphaConsole,
+  installGlobalConsole,
   mountAlpha,
   registerAssets,
   setActiveScriptDirectory,
   type AlphaGame,
   type AlphaRuntimeHandle,
-  type AlphaTool,
-  type DebugRenderOptions,
 } from 'alpha-engine';
 import { EXPORTED_SCENES, type ExportedSceneEntry } from './scenes.generated';
+
+// Install Alpha Developer Console for runtime & physics diagnostics (accessible via window.alphaConsole).
+installGlobalConsole();
+alphaConsole.attachNativeConsole();
+alphaConsole.attachGlobalErrorHandlers();
 
 // Register all exported project assets (media + runtime JSON data) for standalone execution.
 const EXPORTED_ASSETS: string[] = ${safeAssets};
@@ -1053,21 +1058,7 @@ registerAssets(EXPORTED_ASSETS, '.');
 interface InstantiatedScene {
   world: World;
   game: AlphaGame | null;
-  width: number;
-  height: number;
-}
-
-function resolveWorldDimensions(world: World): { width: number; height: number } {
-  const primary = world.windows[0];
-  const width =
-    primary && Number.isFinite(primary.width) && primary.width >= 64
-      ? Math.round(primary.width)
-      : 900;
-  const height =
-    primary && Number.isFinite(primary.height) && primary.height >= 64
-      ? Math.round(primary.height)
-      : 540;
-  return { width, height };
+  overlay: unknown;
 }
 
 async function instantiateSceneModule(
@@ -1088,6 +1079,7 @@ async function instantiateSceneModule(
 
   let world: World | null = null;
   let game: AlphaGame | null = null;
+  let overlay: unknown = mod.html ?? mod.dom ?? mod.element ?? mod.overlay ?? null;
 
   if (output instanceof World) {
     world = output;
@@ -1097,9 +1089,18 @@ async function instantiateSceneModule(
     'world' in output &&
     (output as { world: unknown }).world instanceof World
   ) {
-    const typed = output as { world: World; game?: AlphaGame | null };
+    const typed = output as {
+      world: World;
+      game?: AlphaGame | null;
+      html?: unknown;
+      dom?: unknown;
+      element?: unknown;
+      overlay?: unknown;
+      ui?: unknown;
+    };
     world = typed.world;
     game = typed.game ?? null;
+    overlay = typed.html ?? typed.dom ?? typed.element ?? typed.overlay ?? typed.ui ?? overlay;
   }
 
   if (!world) {
@@ -1108,8 +1109,7 @@ async function instantiateSceneModule(
     );
   }
 
-  const dims = resolveWorldDimensions(world);
-  return { world, game, width: dims.width, height: dims.height };
+  return { world, game, overlay };
 }
 
 function pickInitialScene(): ExportedSceneEntry {
@@ -1132,209 +1132,209 @@ if (!maybeCanvas) {
   throw new Error('Canvas element #alpha-canvas not found in index.html');
 }
 const canvasEl: HTMLCanvasElement = maybeCanvas;
-
-const titleEl = document.getElementById('scene-title');
-const hintEl = document.getElementById('scene-hint');
-const entryBadgeEl = document.getElementById('scene-entry-badge');
-const sceneSelect = document.getElementById('scene-select') as HTMLSelectElement | null;
+const stageEl = document.getElementById('alpha-stage') as HTMLElement | null;
+const uiOverlayEl = document.getElementById('alpha-ui-overlay') as HTMLElement | null;
+const viewportEl = document.getElementById('alpha-viewport') as HTMLElement | null;
 const errorBox = document.getElementById('error-box');
-const metricTime = document.getElementById('metric-time');
-const metricBodies = document.getElementById('metric-bodies');
-const metricParticles = document.getElementById('metric-particles');
-const metricCollisions = document.getElementById('metric-collisions');
-const metricEnergy = document.getElementById('metric-energy');
-const playBtn = document.getElementById('btn-play');
-const stepBtn = document.getElementById('btn-step');
-const resetBtn = document.getElementById('btn-reset');
-const toolButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-alpha-tool]'));
-const speedButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-alpha-speed]'));
-const debugChecks = Array.from(document.querySelectorAll<HTMLInputElement>('[data-alpha-debug]'));
 
-function showError(message: string) {
+let unsubscribeOverlay: (() => void) | null = null;
+
+function mountSceneOverlays(world: World, overlay: unknown): void {
+  if (!uiOverlayEl) return;
+  uiOverlayEl.innerHTML = '';
+
+  const appendItem = (item: unknown): void => {
+    if (typeof HTMLElement !== 'undefined' && item instanceof HTMLElement) {
+      uiOverlayEl.appendChild(item);
+    } else if (typeof item === 'string' && item.trim().length > 0) {
+      const wrapper = document.createElement('div');
+      wrapper.innerHTML = item;
+      while (wrapper.firstChild) {
+        uiOverlayEl.appendChild(wrapper.firstChild);
+      }
+    }
+  };
+
+  const wAny = world as unknown as {
+    getHTMLOverlays?: () => readonly unknown[];
+    onHTMLOverlayChange?: (cb: () => void) => () => void;
+  };
+  const items = typeof wAny.getHTMLOverlays === 'function' ? wAny.getHTMLOverlays() : [];
+  for (const item of items) {
+    appendItem(item);
+  }
+  appendItem(overlay);
+}
+
+function bindWorldOverlays(world: World, overlay: unknown): void {
+  if (unsubscribeOverlay) {
+    unsubscribeOverlay();
+    unsubscribeOverlay = null;
+  }
+  mountSceneOverlays(world, overlay);
+  const wAny = world as unknown as {
+    onHTMLOverlayChange?: (cb: () => void) => () => void;
+  };
+  if (typeof wAny.onHTMLOverlayChange === 'function') {
+    unsubscribeOverlay = wAny.onHTMLOverlayChange(() => {
+      mountSceneOverlays(world, overlay);
+    });
+  }
+}
+
+function showError(message: string): void {
   if (!errorBox) return;
   errorBox.style.display = 'block';
   errorBox.textContent = message;
 }
 
-function clearError() {
+function clearError(): void {
   if (!errorBox) return;
   errorBox.style.display = 'none';
   errorBox.textContent = '';
 }
 
-function syncHeaderMeta(
-  scene: ExportedSceneEntry,
-  game: AlphaGame | null,
-  dims: { width: number; height: number }
-) {
-  if (titleEl) {
-    titleEl.textContent = game?.title ?? scene.name ?? ${safeProjectName};
+function applyOutputWindowLayout(world: World): { sizePct: number; bgColor: string } {
+  const sizePct = typeof world?.getSizePercent === 'function' ? world.getSizePercent() : 100;
+  const bgColor = world?.backgroundColor || '#0B111E';
+
+  document.documentElement.style.background = bgColor;
+  document.body.style.background = bgColor;
+  if (viewportEl) {
+    viewportEl.style.background = bgColor;
   }
-  if (hintEl) {
-    hintEl.textContent =
-      game?.controlsHint ??
-      'Drag rigid bodies or soft-body nodes, or pick a physics tool to interact.';
+
+  const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1280);
+  const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 800);
+  const isPortrait = vh > vw;
+  const landscapeW = isPortrait ? vh : vw;
+  const landscapeH = isPortrait ? vw : vh;
+
+  const targetW = Math.max(80, Math.round((landscapeW * sizePct) / 100));
+  const targetH = Math.max(80, Math.round((landscapeH * sizePct) / 100));
+
+  if (stageEl) {
+    stageEl.style.width = \`\${targetW}px\`;
+    stageEl.style.height = \`\${targetH}px\`;
+    stageEl.style.transform = isPortrait ? 'rotate(90deg)' : '';
+    stageEl.style.background = bgColor;
   }
-  if (entryBadgeEl) {
-    entryBadgeEl.textContent = \`Scene: \${scene.path}\`;
-  }
-  canvasEl.style.aspectRatio = \`\${dims.width} / \${dims.height}\`;
+  canvasEl.dataset.alphaRotated = isPortrait ? 'true' : 'false';
+
+  return { sizePct, bgColor };
+}
+
+function syncDocumentMeta(scene: ExportedSceneEntry, game: AlphaGame | null): void {
+  const label = game?.title ?? scene.name ?? ${safeProjectName};
+  document.title = label;
 }
 
 async function bootstrap(): Promise<void> {
   const initialScene = pickInitialScene();
   let activeScene: ExportedSceneEntry = initialScene;
-  let activeModule: Record<string, unknown> = {};
 
   setActiveScriptDirectory(initialScene.dir);
   const loadedInitial = await initialScene.load();
-  activeModule = loadedInitial;
   const initialInstance = await instantiateSceneModule(loadedInitial, initialScene);
-  syncHeaderMeta(initialScene, initialInstance.game, initialInstance);
-
-  if (sceneSelect) {
-    sceneSelect.innerHTML = '';
-    for (const s of EXPORTED_SCENES) {
-      const opt = document.createElement('option');
-      opt.value = s.id;
-      opt.textContent = \`\${s.name} (\${s.path})\`;
-      sceneSelect.appendChild(opt);
-    }
-    sceneSelect.value = initialScene.id;
-    if (EXPORTED_SCENES.length <= 1) {
-      sceneSelect.style.display = 'none';
-    }
-  }
 
   let activeWorld: World = initialInstance.world;
   let activeGame: AlphaGame | null = initialInstance.game;
 
+  syncDocumentMeta(initialScene, activeGame);
+  bindWorldOverlays(activeWorld, initialInstance.overlay);
+  let lastApplied = applyOutputWindowLayout(activeWorld);
+
   const runtime: AlphaRuntimeHandle = mountAlpha(canvasEl, {
-    world: initialInstance.world,
-    game: initialInstance.game,
-    width: initialInstance.width,
-    height: initialInstance.height,
+    world: activeWorld,
+    game: activeGame,
     autoPlay: true,
+    fillContainer: true,
+    allowSpawning: false,
     tool: 'drag',
+    debugOptions: {
+      showGrid: false,
+      showTelemetryOverlay: false,
+      showRigs: true,
+      showSoftStrain: true,
+    },
     onError: (err) => {
+      alphaConsole.reportPhysicsError('runtime', err, 'Standalone runtime error');
       showError(\`Simulation runtime error: \${err.message}\`);
     },
     onReset: () => {
       void switchScene(activeScene.id);
       return { world: activeWorld, game: activeGame };
     },
-    onMetrics: (m) => {
-      if (metricTime) metricTime.textContent = \`\${m.time.toFixed(2)} s\`;
-      if (metricBodies) metricBodies.textContent = \`\${m.rigidBodyCount} / \${m.softNodeCount}\`;
-      if (metricParticles) metricParticles.textContent = String(m.particleCount);
-      if (metricCollisions) metricCollisions.textContent = String(m.activeCollisionCount);
-      if (metricEnergy) metricEnergy.textContent = \`\${m.kineticEnergy.toFixed(1)} J\`;
+    onMetrics: () => {
+      const nextPct = typeof activeWorld?.getSizePercent === 'function' ? activeWorld.getSizePercent() : 100;
+      const nextBg = activeWorld.backgroundColor || '#0B111E';
+      if (nextPct !== lastApplied.sizePct || nextBg !== lastApplied.bgColor) {
+        lastApplied = applyOutputWindowLayout(activeWorld);
+      }
     },
   });
+
+  const handleViewportResize = (): void => {
+    lastApplied = applyOutputWindowLayout(activeWorld);
+  };
+  window.addEventListener('resize', handleViewportResize);
+  window.addEventListener('orientationchange', handleViewportResize);
 
   async function switchScene(sceneIdOrPath: string): Promise<boolean> {
     const nextScene = EXPORTED_SCENES.find(
       (s) => s.id === sceneIdOrPath || s.path === sceneIdOrPath
     );
     if (!nextScene) {
-      showError(\`Unknown scene "\${sceneIdOrPath}".\`);
+      const msg = \`Unknown scene "\${sceneIdOrPath}".\`;
+      alphaConsole.warn(msg);
+      showError(msg);
       return false;
     }
     try {
       clearError();
       setActiveScriptDirectory(nextScene.dir);
       const nextLoaded = await nextScene.load();
-      activeModule = nextLoaded;
       const nextInstance = await instantiateSceneModule(nextLoaded, nextScene);
       activeScene = nextScene;
       activeWorld = nextInstance.world;
       activeGame = nextInstance.game;
-      syncHeaderMeta(nextScene, nextInstance.game, nextInstance);
-      runtime.setScene(nextInstance.world, nextInstance.game, {
-        width: nextInstance.width,
-        height: nextInstance.height,
+      syncDocumentMeta(nextScene, activeGame);
+      bindWorldOverlays(activeWorld, nextInstance.overlay);
+      lastApplied = applyOutputWindowLayout(activeWorld);
+      runtime.setScene(activeWorld, activeGame, {
         autoPlay: true,
       });
-      if (sceneSelect) sceneSelect.value = nextScene.id;
-      if (playBtn) playBtn.textContent = 'Pause';
       return true;
     } catch (err) {
-      showError(
-        \`Failed to switch to scene "\${nextScene.path}": \${err instanceof Error ? err.message : String(err)}\`
-      );
+      const msg = \`Failed to switch to scene "\${nextScene.path}": \${err instanceof Error ? err.message : String(err)}\`;
+      alphaConsole.reportPhysicsError('runtime', err, msg);
+      showError(msg);
       return false;
     }
   }
 
-  if (sceneSelect) {
-    sceneSelect.addEventListener('change', () => {
-      void switchScene(sceneSelect.value);
-    });
-  }
-
-  if (playBtn) {
-    playBtn.addEventListener('click', () => {
-      const nowPlaying = runtime.togglePlay();
-      playBtn.textContent = nowPlaying ? 'Pause' : 'Play';
-    });
-  }
-
-  if (stepBtn) {
-    stepBtn.addEventListener('click', () => {
-      runtime.pause();
-      if (playBtn) playBtn.textContent = 'Play';
-      runtime.step(1 / 60);
-    });
-  }
-
-  if (resetBtn) {
-    resetBtn.addEventListener('click', () => {
-      void switchScene(activeScene.id);
-    });
-  }
-
-  for (const btn of toolButtons) {
-    btn.addEventListener('click', () => {
-      const tool = (btn.dataset.alphaTool ?? 'drag') as AlphaTool;
-      runtime.setTool(tool);
-      for (const other of toolButtons) {
-        other.classList.toggle('active', other === btn);
-      }
-    });
-  }
-
-  for (const btn of speedButtons) {
-    btn.addEventListener('click', () => {
-      const scale = Number(btn.dataset.alphaSpeed ?? '1');
-      if (Number.isFinite(scale)) {
-        runtime.setTimeScale(scale);
-        for (const other of speedButtons) {
-          other.classList.toggle('active', other === btn);
-        }
-      }
-    });
-  }
-
-  for (const chk of debugChecks) {
-    chk.addEventListener('change', () => {
-      const key = chk.dataset.alphaDebug as keyof DebugRenderOptions | undefined;
-      if (key) {
-        runtime.setDebugOptions({ [key]: chk.checked });
-      }
-    });
-  }
-
   window.addEventListener('pagehide', () => {
+    window.removeEventListener('resize', handleViewportResize);
+    window.removeEventListener('orientationchange', handleViewportResize);
+    if (unsubscribeOverlay) {
+      unsubscribeOverlay();
+      unsubscribeOverlay = null;
+    }
+    if (uiOverlayEl) uiOverlayEl.innerHTML = '';
+    alphaConsole.detachGlobalErrorHandlers();
+    alphaConsole.detachNativeConsole();
     runtime.destroy();
   });
 
   const winGlobal = window as unknown as Record<string, unknown>;
   winGlobal.alphaRuntime = runtime;
+  winGlobal.alphaConsole = alphaConsole;
   winGlobal.alphaScenes = EXPORTED_SCENES;
   winGlobal.switchAlphaScene = switchScene;
 }
 
 void bootstrap().catch((err) => {
+  alphaConsole.reportPhysicsError('runtime', err, 'Standalone bootstrap failed');
   showError(err instanceof Error ? err.message : String(err));
 });
 `;
@@ -1350,9 +1350,9 @@ export function generateProjectIndexHtml(
   alphaEngineRelPath = './alpha-engine',
   sceneCount = 1
 ): string {
+  void entryPath;
+  void sceneCount;
   const safeTitle = escapeHtml(projectName);
-  const safeEntry = escapeHtml(entryPath);
-  const safeEngine = escapeHtml(alphaEngineRelPath.replace(/\/+$/, ''));
   const isWorkspace = alphaEngineRelPath.startsWith('..');
 
   const serveHint = isWorkspace
@@ -1363,145 +1363,73 @@ export function generateProjectIndexHtml(
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b111e'/%3E%3Ccircle cx='32' cy='32' r='18' fill='none' stroke='%2338bdf8' stroke-width='6'/%3E%3Ccircle cx='32' cy='32' r='6' fill='%2338bdf8'/%3E%3C/svg%3E" />
-    <title>${safeTitle} — Alpha 2D Standalone</title>
+    <title>${safeTitle}</title>
     <style>
-      :root {
-        color-scheme: dark;
-        --bg: #0b111e;
-        --panel: #0f172a;
-        --border: #1e293b;
-        --text: #e2e8f0;
-        --muted: #94a3b8;
-        --accent: #38bdf8;
-      }
       * { box-sizing: border-box; }
-      body {
+      html, body {
         margin: 0;
-        min-height: 100vh;
-        background: var(--bg);
-        color: var(--text);
-        font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-        display: flex;
-        flex-direction: column;
-      }
-      main {
-        flex: 1;
-        max-width: 1040px;
+        padding: 0;
         width: 100%;
-        margin: 0 auto;
-        padding: 16px;
-        display: flex;
-        flex-direction: column;
-        gap: 12px;
-      }
-      header {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-      }
-      h1 { margin: 0; font-size: 20px; font-weight: 700; }
-      .hint { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
-      .header-right {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 8px;
-      }
-      .badge {
-        font-size: 11px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        color: var(--accent);
-        background: rgba(56, 189, 248, 0.12);
-        border: 1px solid rgba(56, 189, 248, 0.35);
-        border-radius: 6px;
-        padding: 4px 8px;
-      }
-      select {
-        background: var(--panel);
-        color: var(--text);
-        border: 1px solid #334155;
-        border-radius: 6px;
-        padding: 5px 10px;
-        font-size: 12px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        cursor: pointer;
-      }
-      .toolbar {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px;
-        padding: 6px;
-        background: var(--panel);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-      }
-      button {
-        background: #1e293b;
-        color: var(--text);
-        border: 1px solid #334155;
-        border-radius: 6px;
-        padding: 5px 10px;
-        font-size: 12px;
-        font-weight: 500;
-        cursor: pointer;
-      }
-      button:hover { background: #334155; }
-      button.active {
-        background: var(--accent);
-        border-color: var(--accent);
-        color: #082f49;
-        font-weight: 700;
-      }
-      .stage {
-        border: 1px solid var(--border);
-        border-radius: 10px;
+        height: 100%;
         overflow: hidden;
-        background: #020617;
+        background: #0b111e;
       }
-      canvas {
+      #alpha-viewport {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+      }
+      #alpha-stage {
+        position: relative;
+        width: 100%;
+        height: 100%;
+        flex-shrink: 0;
+        overflow: hidden;
+        transform-origin: center center;
+      }
+      #alpha-canvas {
         display: block;
         width: 100%;
-        height: auto;
+        height: 100%;
         touch-action: none;
         outline: none;
       }
-      .controls-row {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        font-size: 12px;
+      #alpha-ui-overlay {
+        position: absolute;
+        inset: 0;
+        z-index: 10;
+        pointer-events: none;
+        overflow: auto;
       }
-      .group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-      label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); cursor: pointer; }
-      .metrics {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-        gap: 8px;
-        background: var(--panel);
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        padding: 10px 12px;
-        font-size: 11px;
-        color: var(--muted);
-      }
-      .metrics strong {
-        display: block;
-        color: var(--text);
-        font-size: 13px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        margin-top: 2px;
+      #alpha-ui-overlay a,
+      #alpha-ui-overlay button,
+      #alpha-ui-overlay dialog,
+      #alpha-ui-overlay form,
+      #alpha-ui-overlay input,
+      #alpha-ui-overlay label,
+      #alpha-ui-overlay select,
+      #alpha-ui-overlay textarea,
+      #alpha-ui-overlay [role="dialog"],
+      #alpha-ui-overlay [data-interactive="true"] {
+        pointer-events: auto;
       }
       #error-box {
         display: none;
+        position: fixed;
+        top: 12px;
+        left: 12px;
+        right: 12px;
+        z-index: 40;
         padding: 10px 12px;
-        background: rgba(244, 63, 94, 0.14);
-        border: 1px solid rgba(244, 63, 94, 0.5);
+        background: rgba(15, 23, 42, 0.92);
+        border: 1px solid rgba(244, 63, 94, 0.65);
         color: #fecdd3;
         border-radius: 8px;
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1509,77 +1437,30 @@ export function generateProjectIndexHtml(
         white-space: pre-wrap;
       }
       .back-link {
-        color: var(--accent);
+        position: fixed;
+        top: 10px;
+        left: 10px;
+        z-index: 25;
+        color: #e2e8f0;
+        background: rgba(15, 23, 42, 0.72);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        border-radius: 6px;
+        padding: 5px 10px;
         text-decoration: none;
+        font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
         font-size: 12px;
-        display: inline-block;
-        margin-bottom: 4px;
+        backdrop-filter: blur(4px);
       }
-      .back-link:hover { text-decoration: underline; }
+      .back-link:hover { border-color: #38bdf8; }
     </style>
   </head>
   <body>
-    <main>
-      <header>
-        <div>
-          ${isWorkspace ? '<a id="workspace-back-link" class="back-link" href="../../index.html">&larr; Back to Workspace Projects</a>' : ''}
-          <h1 id="scene-title">${safeTitle}</h1>
-          <p class="hint" id="scene-hint">Loading Alpha scene (${safeEntry})...</p>
-        </div>
-        <div class="header-right">
-          ${sceneCount > 1 ? '<select id="scene-select" aria-label="Active scene selector"></select>' : '<select id="scene-select" style="display:none" aria-label="Active scene selector"></select>'}
-          <span class="badge" id="scene-entry-badge">Scene: ${safeEntry}</span>
-          <span class="badge">Engine: ${safeEngine}</span>
-        </div>
-      </header>
-
-      <div id="error-box" role="alert"></div>
-
-      <div class="toolbar" aria-label="Alpha interaction tools">
-        <button type="button" data-alpha-tool="drag" class="active">Drag</button>
-        <button type="button" data-alpha-tool="explode">Explode</button>
-        <button type="button" data-alpha-tool="box">Box</button>
-        <button type="button" data-alpha-tool="circle">Circle</button>
-        <button type="button" data-alpha-tool="capsule">Capsule</button>
-        <button type="button" data-alpha-tool="polygon">Polygon</button>
-        <button type="button" data-alpha-tool="chain">Chain</button>
-        <button type="button" data-alpha-tool="ragdoll">Ragdoll</button>
-        <button type="button" data-alpha-tool="spinner">Spinner</button>
-        <button type="button" data-alpha-tool="soft_blob">Soft Blob</button>
-        <button type="button" data-alpha-tool="soft_grid">Soft Grid</button>
-        <button type="button" data-alpha-tool="vortex">Vortex</button>
-        <button type="button" data-alpha-tool="particles">Particles</button>
-      </div>
-
-      <div class="stage">
-        <canvas id="alpha-canvas" width="900" height="540" tabindex="0"></canvas>
-      </div>
-
-      <div class="controls-row">
-        <div class="group">
-          <button type="button" id="btn-play">Pause</button>
-          <button type="button" id="btn-step">Step</button>
-          <button type="button" id="btn-reset">Reset</button>
-          <button type="button" data-alpha-speed="0.25">0.25x</button>
-          <button type="button" data-alpha-speed="0.5">0.5x</button>
-          <button type="button" data-alpha-speed="1" class="active">1x</button>
-          <button type="button" data-alpha-speed="2">2x</button>
-        </div>
-        <div class="group">
-          <label><input type="checkbox" data-alpha-debug="showRigs" checked /> Rigs</label>
-          <label><input type="checkbox" data-alpha-debug="showVelocities" /> Velocities</label>
-          <label><input type="checkbox" data-alpha-debug="showContacts" /> Contacts</label>
-          <label><input type="checkbox" data-alpha-debug="showAABBs" /> AABBs</label>
-          <label><input type="checkbox" data-alpha-debug="showSoftStrain" checked /> Strain</label>
-        </div>
-      </div>
-
-      <div class="metrics">
-        <div>Sim Time<strong id="metric-time">0.00 s</strong></div>
-        <div>Bodies / Nodes<strong id="metric-bodies">0 / 0</strong></div>
-        <div>Particles<strong id="metric-particles">0</strong></div>
-        <div>Collisions<strong id="metric-collisions">0</strong></div>
-        <div>Kinetic Energy<strong id="metric-energy">0.0 J</strong></div>
+    ${isWorkspace ? '<a id="workspace-back-link" class="back-link" href="../../index.html">&larr; Workspace Projects</a>' : ''}
+    <div id="error-box" role="alert"></div>
+    <main id="alpha-viewport">
+      <div id="alpha-stage">
+        <canvas id="alpha-canvas" tabindex="0"></canvas>
+        <div id="alpha-ui-overlay"></div>
       </div>
     </main>
 

@@ -80,6 +80,11 @@ export class RigidBody {
   linearDamping: number;
   angularDamping: number;
   gravityScale: number;
+  /**
+   * Configurable rigidness in [0, 1] (0 = highly flexible/compliant, 1 = highly rigid).
+   * Kept separate from density, mass, strength, and fracture resistance.
+   */
+  rigidness: number;
 
   layer: number;
   mask: number;
@@ -120,6 +125,7 @@ export class RigidBody {
     this.linearDamping = clamp(Number.isFinite(config.linearDamping) ? config.linearDamping! : 0.01, 0, 50);
     this.angularDamping = clamp(Number.isFinite(config.angularDamping) ? config.angularDamping! : 0.02, 0, 50);
     this.gravityScale = clamp(Number.isFinite(config.gravityScale) ? config.gravityScale! : 1.0, -100, 100);
+    this.rigidness = clamp(Number.isFinite(config.rigidness) ? config.rigidness! : 1.0, 0, 1);
 
     this.layer = config.layer ?? 1;
     this.mask = config.mask ?? 0xffffffff;
@@ -151,6 +157,23 @@ export class RigidBody {
   clearSprite(): this {
     this.sprite = null;
     return this;
+  }
+
+  /**
+   * Sets body rigidness in [0, 1] (0 = flexible/compliant contact response, 1 = rigid).
+   * Does not alter density, mass, or fracture resistance.
+   */
+  setRigidness(value: number): this {
+    this.rigidness = clamp(Number.isFinite(value) ? value : 1.0, 0, 1);
+    return this;
+  }
+
+  /**
+   * Returns normalized contact compliance derived from rigidness: 0 at rigidness=1, up to 0.65 at rigidness=0.
+   */
+  getCompliance(): number {
+    const flex = 1 - clamp(this.rigidness, 0, 1);
+    return flex * flex * 0.65;
   }
 
   /**

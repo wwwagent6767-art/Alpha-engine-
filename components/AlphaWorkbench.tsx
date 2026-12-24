@@ -1,6 +1,10 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as ReactDOM from 'react-dom';
+import * as ReactDOMClient from 'react-dom/client';
+import * as ReactJsxRuntime from 'react/jsx-runtime';
+import * as ReactJsxDevRuntime from 'react/jsx-dev-runtime';
 import {
   Play,
   Pause,
@@ -23,6 +27,7 @@ import {
   PanelLeftOpen,
   X,
   Download,
+  Terminal,
 } from 'lucide-react';
 import * as alphaRuntime from '@/lib/alpha';
 import * as inkAndBonesRuntime from '@sero-ai/ink-and-bones';
@@ -32,22 +37,25 @@ import {
   DebugRenderOptions,
   SimulationMetrics,
   World,
+  alphaConsole,
 } from '@/lib/alpha';
 import { ALPHA_PRESETS, AlphaPreset } from '@/lib/alpha/presets';
 import type { AssetFile } from '@/lib/file-explorer/types/AssetTypes';
 import { projectAssetHub } from '@/lib/file-explorer/assets/ProjectAssetHub';
 import { PathResolver } from '@/lib/file-explorer/filesystem/PathResolver';
-import SimulationCanvas, { CanvasTool } from './SimulationCanvas';
+import SimulationCanvas, { CanvasTool, SceneOverlayUI } from './SimulationCanvas';
 import CodePlayground, { CompilerDiagnosticItem } from './CodePlayground';
 import LawsPanel from './LawsPanel';
 import ObjectsPanel from './ObjectsPanel';
 import RigPanel from './RigPanel';
+import SystemsPanel from './SystemsPanel';
+import DevConsoleDrawer from './DevConsoleDrawer';
 import ApiReferencePanel from './ApiReferencePanel';
 import ProjectFilesSidebar from './ProjectFilesSidebar';
 import { FileExplorer } from './FileExplorer/FileExplorer';
 import ExportProjectModal from './ExportProjectModal';
 
-type DeckTab = 'code' | 'assets' | 'laws' | 'rig' | 'objects' | 'api';
+type DeckTab = 'code' | 'assets' | 'laws' | 'rig' | 'systems' | 'objects' | 'api';
 
 const BG_QUICK_SWATCHES = ['#0B111E', '#111827', '#1E1B4B', '#052E16', '#F8FAFC'];
 
@@ -69,13 +77,21 @@ const TOOL_ITEMS: Array<{ id: CanvasTool; label: string; icon: React.ComponentTy
 
 export default function AlphaWorkbench() {
   const initialPreset = ALPHA_PRESETS[0];
-  const initialBuild = useMemo(() => initialPreset.build(), [initialPreset]);
+  const initialBuild = useMemo(() => {
+    const b = initialPreset.build();
+    alphaRuntime.ensureWorldCompatibility(b.world);
+    return b;
+  }, [initialPreset]);
 
   const [activePresetId, setActivePresetId] = useState<string>(initialPreset.id);
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [code, setCode] = useState<string>(initialPreset.code);
-  const [world, setWorld] = useState<World>(initialBuild.world);
+  const [world, setWorld] = useState<World>(() => {
+    alphaRuntime.ensureWorldCompatibility(initialBuild.world);
+    return initialBuild.world;
+  });
   const [game, setGame] = useState<AlphaGame | null>(initialBuild.game ?? null);
+  const [overlayUI, setOverlayUI] = useState<SceneOverlayUI>(null);
   const [metrics, setMetrics] = useState<SimulationMetrics>(() => initialBuild.world.getMetrics());
 
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
@@ -97,6 +113,11 @@ export default function AlphaWorkbench() {
   const [isSavingFile, setIsSavingFile] = useState<boolean>(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [isExportModalOpen, setIsExportModalOpen] = useState<boolean>(false);
+  const [isConsoleOpen, setIsConsoleOpen] = useState<boolean>(false);
+  const [consoleCounts, setConsoleCounts] = useState<{ warn: number; error: number }>({
+    warn: 0,
+    error: 0,
+  });
 
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -105,8 +126,31 @@ export default function AlphaWorkbench() {
   // Hydrate persisted localStorage files/folders cleanly on client mount
   useEffect(() => {
     projectAssetHub.hydrateFromStorage().catch((err) => {
-      console.warn('[Alpha Files] Failed to hydrate persisted workspace:', err);
+      alphaConsole.warn('Failed to hydrate persisted workspace', err);
     });
+  }, []);
+
+  // Attach Alpha Developer Console to native console & global error handlers
+  useEffect(() => {
+    let active = true;
+    alphaConsole.attachNativeConsole();
+    alphaConsole.attachGlobalErrorHandlers();
+    const unsub = alphaConsole.subscribe(() => {
+      if (!active) return;
+      const c = alphaConsole.getCounts();
+      setConsoleCounts({ warn: c.warn, error: c.error });
+    });
+    queueMicrotask(() => {
+      if (!active) return;
+      const initC = alphaConsole.getCounts();
+      setConsoleCounts({ warn: initC.warn, error: initC.error });
+    });
+    return () => {
+      active = false;
+      unsub();
+      alphaConsole.detachGlobalErrorHandlers();
+      alphaConsole.detachNativeConsole();
+    };
   }, []);
 
   // Close fullscreen Asset Explorer on Escape
@@ -137,15 +181,20 @@ export default function AlphaWorkbench() {
     setMetrics(world.getMetrics());
   }, [world]);
 
-  const applyBuiltResult = useCallback((built: { world: World; game?: AlphaGame }) => {
-    alphaRuntime.stopAllAudio();
-    built.world.setTimeScale(1);
-    setTimeScale(1);
-    setWorld(built.world);
-    setGame(built.game ?? null);
-    setMetrics(built.world.getMetrics());
-    setIsPlaying(true);
-  }, []);
+  const applyBuiltResult = useCallback(
+    (built: { world: World; game?: AlphaGame; ui?: SceneOverlayUI }) => {
+      alphaRuntime.stopAllAudio();
+      alphaRuntime.ensureWorldCompatibility(built.world);
+      built.world.setTimeScale(1);
+      setTimeScale(1);
+      setWorld(built.world);
+      setGame(built.game ?? null);
+      setOverlayUI(built.ui ?? null);
+      setMetrics(built.world.getMetrics());
+      setIsPlaying(true);
+    },
+    []
+  );
 
   const handleCodeChange = useCallback(
     (next: string) => {
@@ -244,16 +293,31 @@ export default function AlphaWorkbench() {
         const { codeFiles, assetPaths } = await projectAssetHub.readAllProjectFiles();
         codeFiles[targetEntry] = targetCode;
 
-        const res = await fetch('/api/compile', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            code: targetCode,
-            entryPath: targetEntry,
-            files: codeFiles,
-            assetPaths,
-          }),
-        });
+        let res: Response | null = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            res = await fetch('/api/compile', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                code: targetCode,
+                entryPath: targetEntry,
+                files: codeFiles,
+                assetPaths,
+              }),
+            });
+            if (res.status !== 502 && res.status !== 503 && res.status !== 504) {
+              break;
+            }
+          } catch (fetchErr) {
+            if (attempt === 2) throw fetchErr;
+          }
+          await new Promise((r) => setTimeout(r, 250));
+        }
+
+        if (!res) {
+          throw new Error('Unable to connect to compiler service.');
+        }
 
         let data: {
           ok: boolean;
@@ -268,6 +332,10 @@ export default function AlphaWorkbench() {
         try {
           data = (await res.json()) as typeof data;
         } catch {
+          const statusMsg =
+            res.status === 502
+              ? 'Compiler server is currently restarting or reloading. Please try running again in a few seconds.'
+              : `Compiler request failed with status ${res.status}.`;
           data = {
             ok: false,
             diagnostics: [
@@ -275,7 +343,7 @@ export default function AlphaWorkbench() {
                 line: 1,
                 column: 1,
                 code: res.status || 0,
-                message: `Compiler request failed with status ${res.status}.`,
+                message: statusMsg,
                 category: 'error',
               },
             ],
@@ -306,12 +374,15 @@ export default function AlphaWorkbench() {
         const assetModules: Record<string, string> = data.assetModules ?? {};
         const moduleCache = new Map<string, { exports: Record<string, unknown> }>();
 
+        const isUnsavedPlaygroundEntry = (p: string) =>
+          p === '__playground_user__.ts' || p === '__playground_user__.tsx';
+
         // Point runtime string-path asset lookup at the executed script's folder
-        const entryDir = entryKey === '__playground_user__.ts' ? '' : PathResolver.getParent(entryKey);
+        const entryDir = isUnsavedPlaygroundEntry(entryKey) ? '' : PathResolver.getParent(entryKey);
         projectAssetHub.setActiveScriptDirectory(entryDir);
 
         const resolveCompiledKey = (rawSpec: string, fromModule: string): string | null => {
-          const fromDir = fromModule === '__playground_user__.ts' ? '' : PathResolver.getParent(fromModule);
+          const fromDir = isUnsavedPlaygroundEntry(fromModule) ? '' : PathResolver.getParent(fromModule);
           const candidate =
             rawSpec.startsWith('./') || rawSpec.startsWith('../')
               ? PathResolver.normalize(fromDir ? `${fromDir}/${rawSpec}` : rawSpec)
@@ -332,7 +403,7 @@ export default function AlphaWorkbench() {
         };
 
         const resolveAssetKey = (rawSpec: string, fromModule: string): string | null => {
-          const fromDir = fromModule === '__playground_user__.ts' ? '' : PathResolver.getParent(fromModule);
+          const fromDir = isUnsavedPlaygroundEntry(fromModule) ? '' : PathResolver.getParent(fromModule);
           const candidate =
             rawSpec.startsWith('./') || rawSpec.startsWith('../')
               ? PathResolver.normalize(fromDir ? `${fromDir}/${rawSpec}` : rawSpec)
@@ -366,6 +437,21 @@ export default function AlphaWorkbench() {
             if (modId === 'ink-and-bones' || modId === '@sero-ai/ink-and-bones') {
               return inkAndBonesRuntime;
             }
+            if (modId === 'react') {
+              return { __esModule: true, default: React, ...React };
+            }
+            if (modId === 'react/jsx-runtime') {
+              return ReactJsxRuntime;
+            }
+            if (modId === 'react/jsx-dev-runtime') {
+              return ReactJsxDevRuntime;
+            }
+            if (modId === 'react-dom') {
+              return { __esModule: true, default: ReactDOM, ...ReactDOM };
+            }
+            if (modId === 'react-dom/client') {
+              return { __esModule: true, default: ReactDOMClient, ...ReactDOMClient };
+            }
             const assetPath = resolveAssetKey(modId, modKey);
             if (assetPath) {
               return { __esModule: true, default: assetPath };
@@ -379,8 +465,28 @@ export default function AlphaWorkbench() {
             );
           };
 
-          const fn = new Function('require', 'exports', 'module', source);
-          fn(sandboxRequire, exportsObj, moduleObj);
+          const sandboxConsole: Console = Object.create(globalThis.console);
+          sandboxConsole.log = (...args: unknown[]) => {
+            alphaConsole.log(...args);
+          };
+          sandboxConsole.info = (...args: unknown[]) => {
+            alphaConsole.info(...args);
+          };
+          sandboxConsole.debug = (...args: unknown[]) => {
+            alphaConsole.debug(...args);
+          };
+          sandboxConsole.warn = (...args: unknown[]) => {
+            alphaConsole.warn(...args);
+          };
+          sandboxConsole.error = (...args: unknown[]) => {
+            alphaConsole.error(...args);
+          };
+          sandboxConsole.clear = () => {
+            alphaConsole.clear();
+          };
+
+          const fn = new Function('require', 'exports', 'module', 'console', 'React', source);
+          fn(sandboxRequire, exportsObj, moduleObj, sandboxConsole, React);
           return moduleObj.exports;
         };
 
@@ -397,19 +503,45 @@ export default function AlphaWorkbench() {
           output = { world: modExports.world, game: modExports.game };
         }
 
+        const exportedOverlay = (modExports.Overlay ??
+          modExports.UI ??
+          modExports.ui ??
+          modExports.overlay ??
+          null) as SceneOverlayUI;
+
         if (output instanceof World) {
-          applyBuiltResult({ world: output });
+          applyBuiltResult({ world: output, ui: exportedOverlay });
         } else if (
           output &&
           typeof output === 'object' &&
           'world' in output &&
           (output as { world: unknown }).world instanceof World
         ) {
-          const typed = output as { world: World; game?: AlphaGame };
-          applyBuiltResult({ world: typed.world, game: typed.game });
+          const typed = output as {
+            world: World;
+            game?: AlphaGame;
+            ui?: SceneOverlayUI;
+            overlay?: SceneOverlayUI;
+            react?: SceneOverlayUI;
+            component?: SceneOverlayUI;
+            html?: SceneOverlayUI;
+            dom?: SceneOverlayUI;
+            element?: SceneOverlayUI;
+          };
+          const resolvedUI =
+            typed.ui ??
+            typed.overlay ??
+            typed.react ??
+            typed.component ??
+            typed.html ??
+            typed.dom ??
+            typed.element ??
+            exportedOverlay ??
+            null;
+          applyBuiltResult({ world: typed.world, game: typed.game, ui: resolvedUI });
         } else {
           setRuntimeError(
-            'Your TypeScript module must export a build() function returning a World or { world, game }.'
+            'Your TypeScript/TSX module must export a build() function returning a World or { world, game, ui? }.'
           );
           setIsCompiling(false);
           return;
@@ -419,6 +551,7 @@ export default function AlphaWorkbench() {
         setAssetImportCount(Object.keys(assetModules).length);
         setLastCompileMs(performance.now() - t0);
       } catch (err) {
+        alphaConsole.reportPhysicsError('runtime', err, 'Playground execution failed');
         setRuntimeError(err instanceof Error ? err.message : 'Execution failed.');
       } finally {
         isCompilingRef.current = false;
@@ -658,6 +791,33 @@ export default function AlphaWorkbench() {
           >
             {isCompiling ? 'Compiling…' : 'Compile & Run'}
           </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setIsConsoleOpen((v) => !v);
+            }}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              isConsoleOpen
+                ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-200'
+                : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+            }`}
+            title="Toggle Developer Console"
+          >
+            <Terminal className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Console</span>
+            {(consoleCounts.error > 0 || consoleCounts.warn > 0) && (
+              <span
+                className={`font-mono text-[10px] px-1 rounded ${
+                  consoleCounts.error > 0
+                    ? 'bg-rose-500/30 text-rose-200'
+                    : 'bg-amber-500/30 text-amber-200'
+                }`}
+              >
+                {consoleCounts.error > 0 ? consoleCounts.error : consoleCounts.warn}
+              </span>
+            )}
+          </button>
         </div>
       </header>
 
@@ -741,6 +901,7 @@ export default function AlphaWorkbench() {
           <SimulationCanvas
             world={world}
             game={game}
+            overlayUI={overlayUI}
             isPlaying={isPlaying}
             tool={tool}
             debugOptions={debugOptions}
@@ -818,12 +979,14 @@ export default function AlphaWorkbench() {
                   ['showContacts', 'Contacts'],
                   ['showAABBs', 'AABBs'],
                   ['showSoftStrain', 'Strain'],
+                  ['showFluidDebug', 'Fluid'],
+                  ['showDestructionDebug', 'Destruct'],
                 ] as const
               ).map(([key, label]) => (
                 <label key={key} className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    checked={debugOptions[key]}
+                    checked={Boolean(debugOptions[key])}
                     onChange={(e) => {
                       e.currentTarget.blur();
                       setDebugOptions((prev) => ({ ...prev, [key]: e.target.checked }));
@@ -891,12 +1054,13 @@ export default function AlphaWorkbench() {
 
         {/* Right Zone: Control & TypeScript Deck */}
         <aside className="w-full lg:w-[370px] xl:w-[430px] shrink-0 flex flex-col rounded-lg border border-slate-800 bg-[#0F172A]/75 overflow-hidden min-h-[560px]">
-          <div className="grid grid-cols-6 border-b border-slate-800 bg-slate-900/60">
+          <div className="grid grid-cols-7 border-b border-slate-800 bg-slate-900/60">
             {(
               [
                 ['code', 'Code'],
                 ['assets', 'Assets'],
                 ['rig', 'Rig'],
+                ['systems', 'Systems'],
                 ['laws', 'Laws'],
                 ['objects', 'Objects'],
                 ['api', 'API'],
@@ -964,6 +1128,10 @@ export default function AlphaWorkbench() {
               />
             )}
 
+            {deckTab === 'systems' && (
+              <SystemsPanel world={world} onWorldMutated={refreshMetrics} />
+            )}
+
             {deckTab === 'laws' && (
               <LawsPanel world={world} onWorldMutated={refreshMetrics} />
             )}
@@ -1016,6 +1184,8 @@ export default function AlphaWorkbench() {
         activeFilePath={activeFilePath}
         code={code}
       />
+
+      <DevConsoleDrawer open={isConsoleOpen} onClose={() => setIsConsoleOpen(false)} />
     </div>
   );
 }
