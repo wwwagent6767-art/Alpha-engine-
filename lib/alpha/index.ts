@@ -33,6 +33,8 @@ export {
   ensureWorldCompatibility,
   getSafePhysicsBounds,
   getSafeSizePercent,
+  getSafeWorldMode,
+  normalizeWorldMode,
 } from './world';
 export type { WorldConfig } from './world';
 export {
@@ -354,6 +356,7 @@ export type {
   SoftBodyMode,
   SoftBodyConfig,
   WindowWallMode,
+  WorldOrientationMode,
   WindowConfig,
   ForceFieldType,
   ForceFieldConfig,

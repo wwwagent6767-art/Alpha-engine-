@@ -128,8 +128,9 @@ export class CanvasRenderer2D {
       if (debug.showTelemetryOverlay) {
         ctx.fillStyle = isLightBg ? 'rgba(15, 23, 42, 0.72)' : 'rgba(148, 163, 184, 0.72)';
         ctx.font = '500 11px "JetBrains Mono", monospace';
+        const modeTag = (world.mode ?? 'landscape').toUpperCase();
         ctx.fillText(
-          `${win.title} · ${win.wallMode.toUpperCase()} (${Math.round(win.width)}×${Math.round(win.height)} · ${win.size})`,
+          `${win.title} · ${win.wallMode.toUpperCase()} · ${modeTag} (${Math.round(win.width)}×${Math.round(win.height)} · ${win.size})`,
           win.x + 10,
           win.y + 18
         );

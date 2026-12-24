@@ -3704,4 +3704,138 @@ export function build() {
       return { world };
     },
   },
+  {
+    id: 'portrait_arcade_drop',
+    name: 'Portrait Arcade Drop (mode: portrait)',
+    category: 'physics',
+    summary:
+      "Demonstrates World({ mode: 'portrait' }) with default 540x900 vertical staging, peg bumpers, and an interactive capsule spinner.",
+    code: `import { World, createSpinner } from 'alpha';
+
+export function build() {
+  const world = new World({
+    mode: 'portrait',
+    gravity: { x: 0, y: 520 },
+    backgroundColor: '#0B111E',
+  });
+
+  // Funnel walls inside 540x900 portrait bounds
+  world.createBody({
+    type: 'static',
+    shape: 'box',
+    position: { x: 110, y: 310 },
+    width: 190,
+    height: 16,
+    angle: 0.42,
+    color: '#475569',
+  });
+  world.createBody({
+    type: 'static',
+    shape: 'box',
+    position: { x: 430, y: 310 },
+    width: 190,
+    height: 16,
+    angle: -0.42,
+    color: '#475569',
+  });
+
+  // Center motorized bumper
+  createSpinner(world, {
+    position: { x: 270, y: 490 },
+    length: 165,
+    thickness: 14,
+    motorSpeed: 3.2,
+    color: '#F59E0B',
+  });
+
+  // Peg grid & falling spheres
+  for (let row = 0; row < 3; row++) {
+    for (let col = 0; col < 4; col++) {
+      world.createBody({
+        type: 'static',
+        shape: 'circle',
+        position: { x: 135 + col * 90 + (row % 2) * 32, y: 615 + row * 72 },
+        radius: 11,
+        restitution: 0.8,
+        color: '#38BDF8',
+      });
+    }
+  }
+
+  for (let i = 0; i < 8; i++) {
+    world.createBody({
+      type: 'dynamic',
+      shape: 'circle',
+      position: { x: 150 + i * 34, y: 90 + (i % 3) * 38 },
+      radius: 14,
+      restitution: 0.72,
+      rigidness: 0.9,
+      color: i % 2 === 0 ? '#22D3EE' : '#FB7185',
+    });
+  }
+
+  return { world };
+}`,
+    build: () => {
+      const world = new alpha.World({
+        mode: 'portrait',
+        gravity: { x: 0, y: 520 },
+        backgroundColor: '#0B111E',
+      });
+
+      world.createBody({
+        type: 'static',
+        shape: 'box',
+        position: { x: 110, y: 310 },
+        width: 190,
+        height: 16,
+        angle: 0.42,
+        color: '#475569',
+      });
+      world.createBody({
+        type: 'static',
+        shape: 'box',
+        position: { x: 430, y: 310 },
+        width: 190,
+        height: 16,
+        angle: -0.42,
+        color: '#475569',
+      });
+
+      alpha.createSpinner(world, {
+        position: { x: 270, y: 490 },
+        length: 165,
+        thickness: 14,
+        motorSpeed: 3.2,
+        color: '#F59E0B',
+      });
+
+      for (let row = 0; row < 3; row++) {
+        for (let col = 0; col < 4; col++) {
+          world.createBody({
+            type: 'static',
+            shape: 'circle',
+            position: { x: 135 + col * 90 + (row % 2) * 32, y: 615 + row * 72 },
+            radius: 11,
+            restitution: 0.8,
+            color: '#38BDF8',
+          });
+        }
+      }
+
+      for (let i = 0; i < 8; i++) {
+        world.createBody({
+          type: 'dynamic',
+          shape: 'circle',
+          position: { x: 150 + i * 34, y: 90 + (i % 3) * 38 },
+          radius: 14,
+          restitution: 0.72,
+          rigidness: 0.9,
+          color: i % 2 === 0 ? '#22D3EE' : '#FB7185',
+        });
+      }
+
+      return { world };
+    },
+  },
 ];

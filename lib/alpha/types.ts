@@ -187,6 +187,8 @@ export interface SoftBodyConfig {
 
 export type WindowWallMode = 'solid' | 'wrap' | 'open';
 
+export type WorldOrientationMode = 'landscape' | 'portrait';
+
 export interface WindowConfig {
   id?: string;
   title?: string;

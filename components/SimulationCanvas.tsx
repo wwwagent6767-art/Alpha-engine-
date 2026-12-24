@@ -19,6 +19,7 @@ import {
   ensureWorldCompatibility,
   getSafePhysicsBounds,
   getSafeSizePercent,
+  getSafeWorldMode,
 } from '@/lib/alpha';
 
 export type CanvasTool =
@@ -86,6 +87,36 @@ class OverlayErrorBoundary extends React.Component<
 
 function isHTMLElementValue(val: unknown): val is HTMLElement {
   return typeof HTMLElement !== 'undefined' && val instanceof HTMLElement;
+}
+
+function computeStageLayout(
+  bounds: { width: number; height: number },
+  sizePct: number,
+  mode: 'landscape' | 'portrait'
+) {
+  const rawW = Math.max(80, bounds.width);
+  const rawH = Math.max(80, bounds.height);
+  const scale = sizePct / 100;
+  if (mode === 'portrait') {
+    const aspectW = rawW <= rawH ? rawW : rawH;
+    const aspectH = rawW <= rawH ? rawH : rawW;
+    return {
+      mode,
+      aspectRatio: `${aspectW} / ${aspectH}`,
+      containerWidth: 'auto',
+      containerHeight: `calc(min(68vh, 620px) * ${scale})`,
+      containerAspectRatio: `${aspectW} / ${aspectH}`,
+      canvasHeight: '100%',
+    };
+  }
+  return {
+    mode,
+    aspectRatio: `${rawW} / ${rawH}`,
+    containerWidth: `${sizePct}%`,
+    containerHeight: 'auto',
+    containerAspectRatio: '',
+    canvasHeight: 'auto',
+  };
 }
 
 interface SimulationCanvasProps {
@@ -247,7 +278,7 @@ export default function SimulationCanvas({
         tag === 'input' ||
         tag === 'select' ||
         el.isContentEditable ||
-        Boolean(el.closest('.cm-editor'))
+        Boolean(el.closest('.cm-editor, .monaco-editor'))
       );
     };
 
@@ -677,16 +708,28 @@ export default function SimulationCanvas({
       const canvas = canvasRef.current;
       const bounds = getSafePhysicsBounds(w);
       const sizePct = getSafeSizePercent(w);
+      const worldMode = getSafeWorldMode(w);
+      const stageLayout = computeStageLayout(bounds, sizePct, worldMode);
       if (container) {
-        const nextWidthCss = `${sizePct}%`;
-        if (container.style.width !== nextWidthCss) {
-          container.style.width = nextWidthCss;
+        if (container.style.width !== stageLayout.containerWidth) {
+          container.style.width = stageLayout.containerWidth;
+        }
+        if (container.style.height !== stageLayout.containerHeight) {
+          container.style.height = stageLayout.containerHeight;
+        }
+        if (container.style.aspectRatio !== stageLayout.containerAspectRatio) {
+          container.style.aspectRatio = stageLayout.containerAspectRatio;
+        }
+        if (container.dataset.alphaMode !== stageLayout.mode) {
+          container.dataset.alphaMode = stageLayout.mode;
         }
       }
       if (canvas && rendererRef.current) {
-        const nextAspectCss = `${bounds.width} / ${bounds.height}`;
-        if (canvas.style.aspectRatio !== nextAspectCss) {
-          canvas.style.aspectRatio = nextAspectCss;
+        if (canvas.style.aspectRatio !== stageLayout.aspectRatio) {
+          canvas.style.aspectRatio = stageLayout.aspectRatio;
+        }
+        if (canvas.style.height !== stageLayout.canvasHeight) {
+          canvas.style.height = stageLayout.canvasHeight;
         }
         const ctx = canvas.getContext('2d');
         if (ctx) {
@@ -781,6 +824,8 @@ export default function SimulationCanvas({
 
   const physicsBounds = getSafePhysicsBounds(world);
   const outputSizePct = getSafeSizePercent(world);
+  const worldMode = getSafeWorldMode(world);
+  const initialStageLayout = computeStageLayout(physicsBounds, outputSizePct, worldMode);
 
   let renderedReactOverlay: React.ReactNode = null;
   if (overlayUI && !isHTMLElementValue(overlayUI) && typeof overlayUI !== 'string') {
@@ -795,13 +840,22 @@ export default function SimulationCanvas({
   return (
     <div
       ref={stageContainerRef}
-      style={{ width: `${outputSizePct}%` }}
-      className="relative mx-auto overflow-hidden rounded-lg border border-slate-800 bg-[#0B111E] transition-[width] duration-150"
+      data-alpha-mode={initialStageLayout.mode}
+      style={{
+        width: initialStageLayout.containerWidth,
+        height: initialStageLayout.containerHeight,
+        aspectRatio: initialStageLayout.containerAspectRatio || undefined,
+        maxWidth: '100%',
+      }}
+      className="relative mx-auto overflow-hidden rounded-lg border border-slate-800 bg-[#0B111E] transition-[width,height] duration-150"
     >
       <canvas
         ref={canvasRef}
         tabIndex={0}
-        style={{ aspectRatio: `${physicsBounds.width} / ${physicsBounds.height}` }}
+        style={{
+          aspectRatio: initialStageLayout.aspectRatio,
+          height: initialStageLayout.canvasHeight,
+        }}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}

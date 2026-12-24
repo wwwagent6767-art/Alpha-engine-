@@ -6,6 +6,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { buildStandaloneAlphaLibrary } from '../lib/export/exportPipeline';
 import { generateProjectIndexHtml, generateStandaloneMainTs } from '../lib/export/standaloneTemplates';
+import { runAlphaCodeCorrections } from '../lib/editor/alphaMonacoSupport';
 
 const REPO_ROOT = process.cwd();
 
@@ -438,3 +439,86 @@ test('Unlimited defaults, World HTML5 overlay API, and HTML5/React preset integr
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('World.mode: supports landscape and portrait orientation defaults, runtime switching, and standalone template layout', async () => {
+  const pkg = buildStandaloneAlphaLibrary(REPO_ROOT);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-mode-test-'));
+  try {
+    materializeTextFiles(tmpDir, pkg.files);
+    const alpha = await import(pathToFileURL(path.join(tmpDir, 'alpha-engine/dist/index.js')).href);
+    const { World, getSafeWorldMode, normalizeWorldMode, ensureWorldCompatibility } = alpha;
+
+    const landscapeWorld = new World();
+    assert.equal(landscapeWorld.getMode(), 'landscape');
+    assert.equal(landscapeWorld.mode, 'landscape');
+    assert.equal(landscapeWorld.getPhysicsBounds().width, 900);
+    assert.equal(landscapeWorld.getPhysicsBounds().height, 560);
+
+    const portraitWorld = new World({ mode: 'portrait' });
+    assert.equal(portraitWorld.getMode(), 'portrait');
+    assert.equal(portraitWorld.mode, 'portrait');
+    assert.equal(portraitWorld.getPhysicsBounds().width, 540);
+    assert.equal(portraitWorld.getPhysicsBounds().height, 900);
+
+    portraitWorld.setMode('landscape');
+    assert.equal(portraitWorld.getMode(), 'landscape');
+    portraitWorld.setMode('portrait');
+    assert.equal(getSafeWorldMode(portraitWorld), 'portrait');
+
+    assert.equal(normalizeWorldMode('PORTRAIT'), 'portrait');
+    assert.equal(normalizeWorldMode('unknown', 'portrait'), 'portrait');
+
+    const legacyObj: Record<string, unknown> = { mode: 'portrait' };
+    ensureWorldCompatibility(legacyObj);
+    assert.equal(typeof legacyObj.getMode, 'function');
+    assert.equal((legacyObj.getMode as () => string)(), 'portrait');
+
+    const mainTs = generateStandaloneMainTs({
+      projectName: 'Portrait Game',
+      scenes: [
+        {
+          id: 'main',
+          name: 'Main',
+          path: 'scripts/main.ts',
+          dir: 'scripts',
+          importPath: './scenes/main.ts',
+          distPath: './scenes/main.js',
+          isDefault: true,
+        },
+      ],
+      assetPaths: [],
+    });
+    assert.ok(mainTs.includes('getSafeWorldMode'));
+    assert.ok(mainTs.includes("worldMode === 'portrait'"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Alpha Monaco support: runAlphaCodeCorrections fixes missing imports, unexported build, World.mode synonyms, and isBullet', () => {
+  const broken = [
+    'function build() {',
+    "  const world = new World({ orientation: 'vertical' });",
+    '  world.createBody({',
+    "    shape: 'circle',",
+    '    position: new Vec2(100, 120),',
+    '    isBullet: true,',
+    '  });',
+    '  function HUD() {',
+    '    const [n, setN] = useState(0);',
+    '    return <button onClick={() => setN(n + 1)}>{n}</button>;',
+    '  }',
+    '  return { world, ui: HUD };',
+    '}',
+  ].join('\n');
+
+  const res = runAlphaCodeCorrections(broken);
+  assert.equal(res.changed, true);
+  assert.ok(res.code.includes("import { World, Vec2 } from 'alpha';"));
+  assert.ok(res.code.includes("import { useState } from 'react';"));
+  assert.ok(res.code.includes('export function build()'));
+  assert.ok(res.code.includes("mode: 'portrait'"));
+  assert.ok(res.code.includes('bullet: true'));
+  assert.ok(!res.code.includes('isBullet:'));
+});
+

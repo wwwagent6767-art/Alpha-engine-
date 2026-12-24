@@ -73,6 +73,7 @@ import type {
   TimeStepDiagnostics,
   TimeStepOverflowPolicy,
   WindowConfig,
+  WorldOrientationMode,
 } from './types';
 import type { AssetCategory, AssetFile } from '../file-explorer/types/AssetTypes';
 import { AlphaWindow } from './window';
@@ -93,6 +94,8 @@ export interface WorldConfig {
   height?: number;
   /** Output window size declared in "%" (e.g. "100%"). 100% covers the entire device screen in landscape mode. */
   size?: string | number;
+  /** Viewport orientation created with the World: 'landscape' (default) or 'portrait'. */
+  mode?: WorldOrientationMode;
   gravity?: IVec2;
   backgroundColor?: string;
   backgroundImage?: string | BackgroundImageConfig;
@@ -196,6 +199,39 @@ export function getSafeSizePercent(world: unknown, fallback: number = 100): numb
   return parseSizePercent(raw, fallback);
 }
 
+export function normalizeWorldMode(
+  mode: unknown,
+  fallback: WorldOrientationMode = 'landscape'
+): WorldOrientationMode {
+  if (typeof mode === 'string') {
+    const clean = mode.trim().toLowerCase();
+    if (clean === 'portrait') return 'portrait';
+    if (clean === 'landscape') return 'landscape';
+  }
+  return fallback;
+}
+
+export function getSafeWorldMode(
+  world: unknown,
+  fallback: WorldOrientationMode = 'landscape'
+): WorldOrientationMode {
+  if (
+    world &&
+    typeof (world as { getMode?: () => WorldOrientationMode }).getMode === 'function'
+  ) {
+    try {
+      return normalizeWorldMode(
+        (world as { getMode: () => WorldOrientationMode }).getMode(),
+        fallback
+      );
+    } catch {
+      // Fall through to property lookup
+    }
+  }
+  const obj = (world ?? {}) as { mode?: unknown };
+  return normalizeWorldMode(obj.mode, fallback);
+}
+
 export function ensureWorldCompatibility(world: unknown): void {
   if (!world || typeof world !== 'object') return;
   const anyWorld = world as Record<string, unknown>;
@@ -217,6 +253,19 @@ export function ensureWorldCompatibility(world: unknown): void {
       if (wins && wins[0] && typeof wins[0].setSize === 'function') {
         wins[0].setSize(formatted);
       }
+    };
+  }
+  if (typeof anyWorld.getMode !== 'function') {
+    anyWorld.getMode = function (this: unknown) {
+      return getSafeWorldMode(this);
+    };
+  }
+  if (typeof anyWorld.setMode !== 'function') {
+    anyWorld.setMode = function (this: unknown, mode: WorldOrientationMode) {
+      (this as { mode?: WorldOrientationMode }).mode = normalizeWorldMode(
+        mode,
+        getSafeWorldMode(this)
+      );
     };
   }
 }
@@ -250,6 +299,7 @@ export class World {
   }> = [];
 
   size: string;
+  mode: WorldOrientationMode;
   backgroundColor: string;
   backgroundImage: BackgroundImageConfig | null = null;
   velocityIterations: number;
@@ -328,8 +378,11 @@ export class World {
   private fluidCounter = 1;
 
   constructor(config: WorldConfig = {}) {
-    this.defaultPhysicsWidth = Math.max(80, Number.isFinite(config.width) ? config.width! : 900);
-    this.defaultPhysicsHeight = Math.max(80, Number.isFinite(config.height) ? config.height! : 560);
+    this.mode = normalizeWorldMode(config.mode, 'landscape');
+    const fallbackW = this.mode === 'portrait' ? 540 : 900;
+    const fallbackH = this.mode === 'portrait' ? 900 : 560;
+    this.defaultPhysicsWidth = Math.max(80, Number.isFinite(config.width) ? config.width! : fallbackW);
+    this.defaultPhysicsHeight = Math.max(80, Number.isFinite(config.height) ? config.height! : fallbackH);
     this.size = formatSizePercent(config.size, 100);
     this.backgroundColor = config.backgroundColor ?? '#0B111E';
     if (config.backgroundImage) {
@@ -386,6 +439,8 @@ export class World {
     this.getPhysicsBounds = this.getPhysicsBounds.bind(this);
     this.getSizePercent = this.getSizePercent.bind(this);
     this.setSize = this.setSize.bind(this);
+    this.getMode = this.getMode.bind(this);
+    this.setMode = this.setMode.bind(this);
     ensureWorldCompatibility(this);
   }
 
@@ -886,6 +941,14 @@ export class World {
 
   animate(target: AnimatableTarget): FluentAnimator {
     return animateFn(this, target);
+  }
+
+  setMode(mode: WorldOrientationMode): void {
+    this.mode = normalizeWorldMode(mode, this.mode);
+  }
+
+  getMode(): WorldOrientationMode {
+    return this.mode;
   }
 
   setSize(size: string | number): void {

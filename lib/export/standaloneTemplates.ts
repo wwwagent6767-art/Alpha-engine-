@@ -1037,12 +1037,15 @@ export function generateStandaloneMainTs(opts: StandaloneMainOptions): string {
   return `import {
   World,
   alphaConsole,
+  getSafePhysicsBounds,
+  getSafeWorldMode,
   installGlobalConsole,
   mountAlpha,
   registerAssets,
   setActiveScriptDirectory,
   type AlphaGame,
   type AlphaRuntimeHandle,
+  type WorldOrientationMode,
 } from 'alpha-engine';
 import { EXPORTED_SCENES, type ExportedSceneEntry } from './scenes.generated';
 
@@ -1194,9 +1197,14 @@ function clearError(): void {
   errorBox.textContent = '';
 }
 
-function applyOutputWindowLayout(world: World): { sizePct: number; bgColor: string } {
+function applyOutputWindowLayout(world: World): {
+  sizePct: number;
+  bgColor: string;
+  mode: WorldOrientationMode;
+} {
   const sizePct = typeof world?.getSizePercent === 'function' ? world.getSizePercent() : 100;
   const bgColor = world?.backgroundColor || '#0B111E';
+  const worldMode = getSafeWorldMode(world);
 
   document.documentElement.style.background = bgColor;
   document.body.style.background = bgColor;
@@ -1206,22 +1214,42 @@ function applyOutputWindowLayout(world: World): { sizePct: number; bgColor: stri
 
   const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1280);
   const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 800);
-  const isPortrait = vh > vw;
-  const landscapeW = isPortrait ? vh : vw;
-  const landscapeH = isPortrait ? vw : vh;
+  const screenIsPortrait = vh > vw;
+  const rotateForLandscape = worldMode === 'landscape' && screenIsPortrait;
 
-  const targetW = Math.max(80, Math.round((landscapeW * sizePct) / 100));
-  const targetH = Math.max(80, Math.round((landscapeH * sizePct) / 100));
+  let targetW: number;
+  let targetH: number;
+
+  if (worldMode === 'portrait') {
+    if (vh >= vw) {
+      targetW = Math.max(80, Math.round((vw * sizePct) / 100));
+      targetH = Math.max(80, Math.round((vh * sizePct) / 100));
+    } else {
+      const bounds = getSafePhysicsBounds(world);
+      const portraitRatio =
+        bounds.width > 0 && bounds.height > bounds.width
+          ? bounds.width / bounds.height
+          : 9 / 16;
+      targetH = Math.max(80, Math.round((vh * sizePct) / 100));
+      targetW = Math.max(80, Math.min(vw, Math.round(targetH * portraitRatio)));
+    }
+  } else {
+    const landscapeW = rotateForLandscape ? vh : vw;
+    const landscapeH = rotateForLandscape ? vw : vh;
+    targetW = Math.max(80, Math.round((landscapeW * sizePct) / 100));
+    targetH = Math.max(80, Math.round((landscapeH * sizePct) / 100));
+  }
 
   if (stageEl) {
     stageEl.style.width = \`\${targetW}px\`;
     stageEl.style.height = \`\${targetH}px\`;
-    stageEl.style.transform = isPortrait ? 'rotate(90deg)' : '';
+    stageEl.style.transform = rotateForLandscape ? 'rotate(90deg)' : '';
     stageEl.style.background = bgColor;
   }
-  canvasEl.dataset.alphaRotated = isPortrait ? 'true' : 'false';
+  canvasEl.dataset.alphaRotated = rotateForLandscape ? 'true' : 'false';
+  canvasEl.dataset.alphaMode = worldMode;
 
-  return { sizePct, bgColor };
+  return { sizePct, bgColor, mode: worldMode };
 }
 
 function syncDocumentMeta(scene: ExportedSceneEntry, game: AlphaGame | null): void {
@@ -1268,7 +1296,12 @@ async function bootstrap(): Promise<void> {
     onMetrics: () => {
       const nextPct = typeof activeWorld?.getSizePercent === 'function' ? activeWorld.getSizePercent() : 100;
       const nextBg = activeWorld.backgroundColor || '#0B111E';
-      if (nextPct !== lastApplied.sizePct || nextBg !== lastApplied.bgColor) {
+      const nextMode = getSafeWorldMode(activeWorld);
+      if (
+        nextPct !== lastApplied.sizePct ||
+        nextBg !== lastApplied.bgColor ||
+        nextMode !== lastApplied.mode
+      ) {
         lastApplied = applyOutputWindowLayout(activeWorld);
       }
     },

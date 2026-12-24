@@ -28,6 +28,8 @@ import {
   X,
   Download,
   Terminal,
+  Monitor,
+  Smartphone,
 } from 'lucide-react';
 import * as alphaRuntime from '@/lib/alpha';
 import * as inkAndBonesRuntime from '@sero-ai/ink-and-bones';
@@ -37,7 +39,9 @@ import {
   DebugRenderOptions,
   SimulationMetrics,
   World,
+  WorldOrientationMode,
   alphaConsole,
+  getSafeWorldMode,
 } from '@/lib/alpha';
 import { ALPHA_PRESETS, AlphaPreset } from '@/lib/alpha/presets';
 import type { AssetFile } from '@/lib/file-explorer/types/AssetTypes';
@@ -96,6 +100,12 @@ export default function AlphaWorkbench() {
 
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [timeScale, setTimeScale] = useState<number>(1);
+  const [worldMode, setWorldMode] = useState<WorldOrientationMode>(() =>
+    getSafeWorldMode(initialBuild.world)
+  );
+  const [projectAssetPaths, setProjectAssetPaths] = useState<string[]>(() =>
+    projectAssetHub.listAssets().map((a) => a.relativePath)
+  );
   const [stepTrigger, setStepTrigger] = useState<number>(0);
   const [tool, setTool] = useState<CanvasTool>('drag');
   const [deckTab, setDeckTab] = useState<DeckTab>('code');
@@ -123,11 +133,21 @@ export default function AlphaWorkbench() {
   const saveFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isCompilingRef = useRef<boolean>(false);
 
-  // Hydrate persisted localStorage files/folders cleanly on client mount
+  // Hydrate persisted localStorage files/folders cleanly on client mount & subscribe asset paths for editor autocomplete
   useEffect(() => {
-    projectAssetHub.hydrateFromStorage().catch((err) => {
-      alphaConsole.warn('Failed to hydrate persisted workspace', err);
-    });
+    const syncAssetPaths = () => {
+      setProjectAssetPaths(projectAssetHub.listAssets().map((a) => a.relativePath));
+    };
+    const unsubRegistry = projectAssetHub.registry.subscribe(syncAssetPaths);
+    projectAssetHub
+      .hydrateFromStorage()
+      .then(syncAssetPaths)
+      .catch((err) => {
+        alphaConsole.warn('Failed to hydrate persisted workspace', err);
+      });
+    return () => {
+      unsubRegistry();
+    };
   }, []);
 
   // Attach Alpha Developer Console to native console & global error handlers
@@ -179,6 +199,7 @@ export default function AlphaWorkbench() {
 
   const refreshMetrics = useCallback(() => {
     setMetrics(world.getMetrics());
+    setWorldMode(getSafeWorldMode(world));
   }, [world]);
 
   const applyBuiltResult = useCallback(
@@ -187,6 +208,7 @@ export default function AlphaWorkbench() {
       alphaRuntime.ensureWorldCompatibility(built.world);
       built.world.setTimeScale(1);
       setTimeScale(1);
+      setWorldMode(getSafeWorldMode(built.world));
       setWorld(built.world);
       setGame(built.game ?? null);
       setOverlayUI(built.ui ?? null);
@@ -969,6 +991,46 @@ export default function AlphaWorkbench() {
                   </button>
                 ))}
               </div>
+
+              <div
+                className="flex items-center gap-0.5 p-0.5 bg-slate-900 border border-slate-800 rounded-md ml-1"
+                title="World orientation mode (world.setMode('landscape' | 'portrait'))"
+              >
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    world.setMode('landscape');
+                    setWorldMode('landscape');
+                  }}
+                  aria-pressed={worldMode === 'landscape'}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium transition-colors ${
+                    worldMode === 'landscape'
+                      ? 'bg-sky-500/25 text-sky-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Monitor className="w-3 h-3" />
+                  <span>Landscape</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    world.setMode('portrait');
+                    setWorldMode('portrait');
+                  }}
+                  aria-pressed={worldMode === 'portrait'}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium transition-colors ${
+                    worldMode === 'portrait'
+                      ? 'bg-sky-500/25 text-sky-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Smartphone className="w-3 h-3" />
+                  <span>Portrait</span>
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-3 text-xs text-slate-300">
@@ -1092,6 +1154,7 @@ export default function AlphaWorkbench() {
                 activeFilePath={activeFilePath}
                 executedFiles={executedFiles}
                 assetImportCount={assetImportCount}
+                assetPaths={projectAssetPaths}
                 code={code}
                 onCodeChange={handleCodeChange}
                 onSelectPreset={handleSelectPreset}
