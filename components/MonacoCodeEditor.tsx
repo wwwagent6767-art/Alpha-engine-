@@ -42,32 +42,78 @@ interface MonacoCodeEditorProps {
   onSaveFile?: () => void;
 }
 
-let monacoEnvInitialized = false;
-
-function ensureMonacoEnvironment(): void {
-  if (typeof window === 'undefined' || monacoEnvInitialized) return;
-  monacoEnvInitialized = true;
-  const win = window as Window & {
-    MonacoEnvironment?: {
-      getWorker: (_workerId: string, label: string) => Worker;
+function loadMonaco(): Promise<typeof Monaco> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Monaco Editor requires a browser environment.'));
+  }
+  const win = window as unknown as Window & {
+    monaco?: typeof Monaco;
+    require?: {
+      (modules: string[], onLoad: () => void, onError: (err: unknown) => void): void;
+      config: (cfg: { paths: Record<string, string> }) => void;
     };
   };
-  if (win.MonacoEnvironment) return;
 
-  win.MonacoEnvironment = {
-    getWorker(_workerId: string, label: string) {
-      if (label === 'typescript' || label === 'javascript') {
-        return new Worker(
-          new URL('monaco-editor/language/typescript/ts.worker.js', import.meta.url),
-          { type: 'module' }
+  if (win.monaco) {
+    return Promise.resolve(win.monaco);
+  }
+
+  return new Promise<typeof Monaco>((resolve, reject) => {
+    const onLoaderReady = () => {
+      try {
+        if (!win.require) {
+          reject(new Error('Monaco AMD loader require() function unavailable.'));
+          return;
+        }
+        win.require.config({
+          paths: {
+            vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.52.0/min/vs',
+          },
+        });
+        win.require(
+          ['vs/editor/editor.main'],
+          () => {
+            if (win.monaco) {
+              resolve(win.monaco);
+            } else {
+              reject(new Error('Monaco global not initialized after load.'));
+            }
+          },
+          (err: unknown) => {
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
         );
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
       }
-      return new Worker(
-        new URL('monaco-editor/editor/editor.worker.js', import.meta.url),
-        { type: 'module' }
+    };
+
+    if (win.require && typeof win.require.config === 'function') {
+      onLoaderReady();
+      return;
+    }
+
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[data-monaco-loader="true"]'
+    );
+    if (existing) {
+      existing.addEventListener('load', onLoaderReady, { once: true });
+      existing.addEventListener(
+        'error',
+        () => reject(new Error('Failed to load Monaco loader script.')),
+        { once: true }
       );
-    },
-  };
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.52.0/min/vs/loader.js';
+    script.async = true;
+    script.dataset.monacoLoader = 'true';
+    script.onload = onLoaderReady;
+    script.onerror = () => reject(new Error('Failed to load Monaco AMD loader script from CDN.'));
+    document.head.appendChild(script);
+  });
 }
 
 function resolveModelPath(filePath: string | null | undefined, code: string): string {
@@ -191,8 +237,7 @@ const MonacoCodeEditor = forwardRef<MonacoCodeEditorHandle, MonacoCodeEditorProp
 
       async function boot() {
         try {
-          ensureMonacoEnvironment();
-          const monaco = await import('monaco-editor');
+          const monaco = await loadMonaco();
           if (disposed || !hostRef.current) return;
 
           monacoRef.current = monaco;

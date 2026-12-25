@@ -27,5 +27,5 @@
     }
   },
   "include": ["next-env.d.ts", "**/*.ts", "**/*.tsx", ".next/types/**/*.ts"],
-  "exclude": ["node_modules", "phaser-box2d-main"]
+  "exclude": ["node_modules", "phaser-box2d-main", "ink-and-bones-main/test"]
 }

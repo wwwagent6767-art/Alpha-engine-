@@ -1223,7 +1223,9 @@ export function registerAlphaMonacoSupport(monaco: typeof Monaco, initialAssetPa
     },
   });
 
-  const tsApi = monaco.typescript;
+  const tsApi =
+    ((monaco.languages as unknown as { typescript?: typeof monaco.typescript })?.typescript ??
+      monaco.typescript) as typeof monaco.typescript;
   const tsDefaults = tsApi.typescriptDefaults;
   tsDefaults.setEagerModelSync(true);
   tsDefaults.setCompilerOptions({
